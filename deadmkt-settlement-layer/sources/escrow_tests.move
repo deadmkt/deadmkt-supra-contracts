@@ -473,7 +473,7 @@ module deadmkt::escrow_tests {
         let token_addr = get_test_token_addr();
         escrow::deposit(trustee, token_addr, FA_AMOUNT);
 
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id, token_addr, FA_AMOUNT);
+        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id);
 
         assert!(escrow::has_pending_rushed(nft_id) == true, 1100);
     }
@@ -493,7 +493,7 @@ module deadmkt::escrow_tests {
         let token_addr = get_test_token_addr();
         escrow::deposit(trustee, token_addr, FA_AMOUNT);
 
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id, token_addr, FA_AMOUNT);
+        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id);
         assert!(escrow::has_pending_rushed(nft_id) == true, 1200);
 
         escrow::cancel_rushed_withdrawal(beneficiary_acct, nft_id);
@@ -516,7 +516,7 @@ module deadmkt::escrow_tests {
         let token_addr = get_test_token_addr();
         escrow::deposit(trustee, token_addr, FA_AMOUNT);
 
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id, token_addr, FA_AMOUNT);
+        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id);
 
         // Advance past grace period (30 batches * 20 blocks/batch + fencepost)
         advance_blocks(framework, 601);
@@ -551,7 +551,7 @@ module deadmkt::escrow_tests {
         let token_addr = get_test_token_addr();
         escrow::deposit(trustee, token_addr, FA_AMOUNT);
 
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id, token_addr, FA_AMOUNT);
+        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id);
         // Don't advance blocks
         escrow::execute_rushed_withdrawal(beneficiary_acct, nft_id); // E_GRACE_NOT_MET
     }
@@ -575,7 +575,7 @@ module deadmkt::escrow_tests {
         let token_addr = get_test_token_addr();
         escrow::deposit(trustee, token_addr, FA_AMOUNT);
 
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id, token_addr, FA_AMOUNT); // E_RUSHED_NOT_ENABLED
+        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id); // E_RUSHED_NOT_ENABLED
     }
 
     // ================================================================
@@ -616,7 +616,7 @@ module deadmkt::escrow_tests {
 
         escrow::start_holding_period(beneficiary_acct, nft_id);
         // Rushed blocked while holding period active
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id, token_addr, FA_AMOUNT); // E_HOLDING_PERIOD_ACTIVE
+        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id); // E_HOLDING_PERIOD_ACTIVE
     }
 
     // ================================================================
@@ -635,7 +635,7 @@ module deadmkt::escrow_tests {
         let token_addr = get_test_token_addr();
         escrow::deposit(trustee, token_addr, FA_AMOUNT);
 
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id, token_addr, FA_AMOUNT);
+        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id);
         // Holding blocked while rushed pending
         escrow::start_holding_period(beneficiary_acct, nft_id); // E_PENDING_WITHDRAWAL
     }
@@ -866,8 +866,8 @@ module deadmkt::escrow_tests {
         let token_addr = get_test_token_addr();
         escrow::deposit(trustee, token_addr, FA_AMOUNT);
 
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id, token_addr, FA_AMOUNT / 2);
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id, token_addr, FA_AMOUNT / 2); // E_WITHDRAWAL_ALREADY_PENDING
+        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id);
+        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id); // E_WITHDRAWAL_ALREADY_PENDING
     }
 
     // ================================================================
@@ -932,7 +932,7 @@ module deadmkt::escrow_tests {
         let token_addr = get_test_token_addr();
         escrow::deposit(trustee, token_addr, FA_AMOUNT);
         account::create_account_for_test(signer::address_of(rando));
-        escrow::request_rushed_withdrawal(rando, nft_id, token_addr, FA_AMOUNT); // E_NOT_BENEFICIARY
+        escrow::request_rushed_withdrawal(rando, nft_id); // E_NOT_BENEFICIARY
     }
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE, rando = @0xBAD)]
@@ -946,7 +946,7 @@ module deadmkt::escrow_tests {
         );
         let token_addr = get_test_token_addr();
         escrow::deposit(trustee, token_addr, FA_AMOUNT);
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id, token_addr, FA_AMOUNT);
+        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id);
         advance_blocks(framework, 31);
         account::create_account_for_test(signer::address_of(rando));
         escrow::execute_rushed_withdrawal(rando, nft_id); // E_NOT_BENEFICIARY
@@ -963,7 +963,7 @@ module deadmkt::escrow_tests {
         );
         let token_addr = get_test_token_addr();
         escrow::deposit(trustee, token_addr, FA_AMOUNT);
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id, token_addr, FA_AMOUNT);
+        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id);
         account::create_account_for_test(signer::address_of(rando));
         escrow::cancel_rushed_withdrawal(rando, nft_id); // E_NOT_BENEFICIARY
     }
@@ -1083,7 +1083,7 @@ module deadmkt::escrow_tests {
         let token_addr = get_test_token_addr();
         // Don't deposit -- rushed request doesn't check balance.
         // This way escrow is empty and the pending_rushed check fires.
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id, token_addr, FA_AMOUNT);
+        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id);
         escrow::deregister_trader(beneficiary_acct, nft_id); // E_PENDING_WITHDRAWAL
     }
 
@@ -1194,8 +1194,8 @@ module deadmkt::escrow_tests {
         let token_addr = get_test_token_addr();
         escrow::deposit(trustee, token_addr, FA_AMOUNT);
 
-        // Request MORE than deposited
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id, token_addr, FA_AMOUNT * 10);
+        // Request rushed withdrawal (amount determined at execution time)
+        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id);
 
         // During grace, trustee withdraws some via transfer_to_beneficiary
         let withdraw_amount = FA_AMOUNT / 2;
@@ -1324,7 +1324,7 @@ module deadmkt::escrow_tests {
         escrow::deposit(trustee, token_addr, FA_AMOUNT);
 
         // Request rushed withdrawal
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id, token_addr, FA_AMOUNT);
+        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id);
 
         // Advance past rushed grace period (rushed_grace_batches=30, blocks_per_batch=20)
         advance_blocks(framework, 601);
