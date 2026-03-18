@@ -1007,10 +1007,23 @@ module deadmkt::tokens {
         let treasury = borrow_global<Treasury>(@deadmkt);
         coin::transfer<SupraCoin>(&escrow_signer, treasury.addr, pending.supra_cost);
 
-        // Mint FA tokens to caller's primary store
+        // C1: Mint FA tokens to caller's primary store, then deposit into escrow.
+        // Tokens exist in the wallet only within this transaction -- never
+        // observable externally. The deposit() call also sets last_activity_at
+        // on-chain, reactivating inactive NFTs.
+        let caps = borrow_global<TokenCaps>(@deadmkt);
+        let emm_meta = caps.emm_metadata_addr;
+        let kay_meta = caps.kay_metadata_addr;
+        let tee_meta = caps.tee_metadata_addr;
+
         fa_mint_to(caller_addr, SYMBOL_EMM, pending.m_amount);
+        escrow::deposit(caller, emm_meta, pending.m_amount);
+
         fa_mint_to(caller_addr, SYMBOL_KAY, pending.k_amount);
+        escrow::deposit(caller, kay_meta, pending.k_amount);
+
         fa_mint_to(caller_addr, SYMBOL_TEE, pending.t_amount);
+        escrow::deposit(caller, tee_meta, pending.t_amount);
 
         // Update global counters
         let gs = borrow_global_mut<GlobalMintState>(@deadmkt);
