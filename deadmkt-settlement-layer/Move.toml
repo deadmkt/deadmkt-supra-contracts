@@ -1,0 +1,27 @@
+[package]
+name = "DeadMKT_Settlement"
+version = "0.1.8"
+authors = ["DeadMKT"]
+
+# Package A: Core settlement layer.
+# Modules: pool_config, nft, escrow, settlement.
+# Friend declarations are internal to this package.
+# Publish first. Then publish DeadMKT_Tokens separately.
+
+[addresses]
+deadmkt = "_"
+
+[dependencies.SupraFramework]
+git = "https://github.com/Entropy-Foundation/aptos-core.git"
+subdir = "aptos-move/framework/supra-framework"
+rev = "dev"
+
+[dependencies.AptosStdlib]
+git = "https://github.com/Entropy-Foundation/aptos-core.git"
+subdir = "aptos-move/framework/aptos-stdlib"
+rev = "dev"
+
+[dependencies.MoveStdlib]
+git = "https://github.com/Entropy-Foundation/aptos-core.git"
+subdir = "aptos-move/framework/move-stdlib"
+rev = "dev"

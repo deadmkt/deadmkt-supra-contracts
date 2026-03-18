@@ -1,0 +1,36 @@
+[package]
+name = "DeadMKT"
+version = "0.1.8"
+authors = ["DeadMKT"]
+
+# Package B: Tokens module (EMM/KAY/TEE, minting, burning, locking, dVRF).
+# Depends on DeadMKT_Settlement (already deployed) for pool_config, escrow, nft.
+# Depends on SupraVrf for dVRF V3.
+# Publish after DeadMKT_Settlement is deployed.
+
+[addresses]
+deadmkt = "_"
+supra_addr = "0x186ba2ba88f4a14ca51f6ce42702c7ebdf6bfcf738d897cc98b986ded6f1219e"
+
+[dependencies.DeadMKT_Settlement]
+local = "../deadmkt-settlement-layer"
+
+[dependencies.SupraFramework]
+git = "https://github.com/Entropy-Foundation/aptos-core.git"
+subdir = "aptos-move/framework/supra-framework"
+rev = "dev"
+
+[dependencies.AptosStdlib]
+git = "https://github.com/Entropy-Foundation/aptos-core.git"
+subdir = "aptos-move/framework/aptos-stdlib"
+rev = "dev"
+
+[dependencies.MoveStdlib]
+git = "https://github.com/Entropy-Foundation/aptos-core.git"
+subdir = "aptos-move/framework/move-stdlib"
+rev = "dev"
+
+[dependencies.SupraVrf]
+git = "https://github.com/Entropy-Foundation/vrf-interface"
+subdir = "supra/testnet"
+rev = "master"
