@@ -71,7 +71,6 @@ module deadmkt::escrow {
     const E_NFT_BLOCKED: u64 = 21;              // R50: NFT in BlockedRegistry -- register/deposit rejected
     const E_INSUFFICIENT_ESCROW: u64 = 22;      // heartbeat requires at least 1 token in escrow
     const E_INSUFFICIENT_TRIPLE_BALANCE: u64 = 23; // sweep: not enough of every token
-    const E_NOT_ADMIN: u64 = 24;                  // C5: transfer_to_beneficiary restricted to admin
 
     // ================================================================
     // Constants
@@ -501,10 +500,9 @@ module deadmkt::escrow {
     // Entry: Transfer to beneficiary (trustee-initiated profit withdrawal)
     // ================================================================
 
-    /// Transfer from escrow to the current beneficiary. Admin-only.
-    /// C5: Gated to admin in DMKT9 -- normal profit exits use burn_from_escrow
-    /// (tokens.move) which converts to SUPRA. This remains as an admin escape
-    /// hatch for manual intervention.
+    /// Transfer from escrow to the current beneficiary. Trustee-initiated.
+    /// Deprecated in DMKT9: use burn_from_escrow (trustee) or
+    /// claim_all_as_supra (beneficiary) for SUPRA exits instead.
     public entry fun transfer_to_beneficiary(
         trustee: &signer,
         nft_id: u64,
@@ -514,8 +512,6 @@ module deadmkt::escrow {
         let trustee_addr = signer::address_of(trustee);
         let now = timestamp::now_seconds();
 
-        // C5: Admin-only gate -- replaces the old trustee-callable path
-        assert!(trustee_addr == pool_config::get_admin(), error::permission_denied(E_NOT_ADMIN));
         assert!(nft::is_trustee(trustee_addr), error::permission_denied(E_NOT_TRUSTEE));
         assert!(exists<WithdrawalConfig>(trustee_addr), error::not_found(E_NOT_REGISTERED));
         assert!(amount > 0, error::invalid_argument(E_ZERO_AMOUNT));
