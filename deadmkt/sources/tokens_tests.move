@@ -620,6 +620,7 @@ module deadmkt::tokens_tests {
         tokens::claim_mint(trustee);
 
         // C1: Tokens in escrow (not wallet) after claim_mint
+        let trustee_addr = signer::address_of(trustee);
         assert!(escrow::get_balance(nft_id, tokens::get_metadata_address(0)) == EVEN_AMOUNT, 1601);
         assert!(escrow::get_balance(nft_id, tokens::get_metadata_address(1)) == EVEN_AMOUNT, 1602);
         assert!(escrow::get_balance(nft_id, tokens::get_metadata_address(2)) == EVEN_AMOUNT, 1603);
