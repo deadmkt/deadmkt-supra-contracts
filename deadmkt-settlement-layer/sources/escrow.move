@@ -126,9 +126,9 @@ module deadmkt::escrow {
     }
 
     /// Pending rushed withdrawal request.
+    /// DMKT9: Simplified -- no token/amount fields. Amount is determined
+    /// at execution time as min(all three token balances).
     struct RushedWithdrawal has store, drop, copy {
-        token_metadata: address,
-        amount: u64,
         executable_after_batch: u64,
         requested_at: u64,
     }
@@ -173,10 +173,9 @@ module deadmkt::escrow {
     }
 
     #[event]
+    /// DMKT9: No token/amount -- rushed withdrawal is now for all triples.
     struct WithdrawalRequested has drop, store {
         nft_id: u64,
-        token: address,
-        amount: u64,
         executable_after_batch: u64,
     }
 
@@ -186,10 +185,11 @@ module deadmkt::escrow {
     }
 
     #[event]
+    /// DMKT9: Amount per token (equal triples), tokens_withdrawn lists addresses.
     struct WithdrawalExecuted has drop, store {
         nft_id: u64,
-        token: address,
-        amount: u64,
+        amount_per_token: u64,
+        tokens_withdrawn: vector<address>,
         beneficiary: address,
     }
 
@@ -565,11 +565,12 @@ module deadmkt::escrow {
     /// Request a rushed withdrawal. Grace period (in batches) must pass
     /// before execute. Trustee can move funds during grace period.
     /// MUTUAL EXCLUSION: Cannot start if holding period is active.
+    /// DMKT9: Request rushed withdrawal. No token/amount params -- just starts
+    /// the grace clock. Amount is determined at execution time as min balance
+    /// across all known tokens (equal triples).
     public entry fun request_rushed_withdrawal(
         beneficiary: &signer,
         nft_id: u64,
-        token_metadata: address,
-        amount: u64,
     ) acquires WithdrawalConfig {
         let beneficiary_addr = signer::address_of(beneficiary);
         let now = timestamp::now_seconds();
@@ -578,7 +579,6 @@ module deadmkt::escrow {
             nft::get_beneficiary(nft_id) == beneficiary_addr,
             error::permission_denied(E_NOT_BENEFICIARY)
         );
-        assert!(amount > 0, error::invalid_argument(E_ZERO_AMOUNT));
 
         let trustee_addr = get_trustee_addr(nft_id);
         let config = borrow_global_mut<WithdrawalConfig>(trustee_addr);
@@ -596,22 +596,22 @@ module deadmkt::escrow {
         let executable_after = current_batch + grace;
 
         config.pending_rushed = option::some(RushedWithdrawal {
-            token_metadata,
-            amount,
             executable_after_batch: executable_after,
             requested_at: now,
         });
 
         event::emit(WithdrawalRequested {
             nft_id,
-            token: token_metadata,
-            amount,
             executable_after_batch: executable_after,
         });
     }
 
     /// Execute a rushed withdrawal after grace period expires.
     /// Transfers min(requested, available) to beneficiary.
+    /// DMKT9: Execute rushed withdrawal as equal triples.
+    /// Withdraws min(all token balances) of each token to beneficiary wallet.
+    /// Amount determined at execution time -- may differ from request time
+    /// if trustee moved funds during grace period.
     public entry fun execute_rushed_withdrawal(
         beneficiary: &signer,
         nft_id: u64,
@@ -650,25 +650,43 @@ module deadmkt::escrow {
             };
         };
 
-        // Compute actual amount (may have been moved during grace)
+        // Compute min balance across all known tokens (equal triples)
         let escrow = borrow_global_mut<Escrow>(trustee_addr);
-        let available = if (table::contains(&escrow.balances, rushed.token_metadata)) {
-            *table::borrow(&escrow.balances, rushed.token_metadata)
-        } else {
-            0
+        let len = vector::length(&escrow.known_tokens);
+        let min_balance = 0xFFFFFFFFFFFFFFFF; // u64::MAX
+        let i = 0;
+        while (i < len) {
+            let token_addr = *vector::borrow(&escrow.known_tokens, i);
+            let bal = if (table::contains(&escrow.balances, token_addr)) {
+                *table::borrow(&escrow.balances, token_addr)
+            } else {
+                0
+            };
+            if (bal < min_balance) { min_balance = bal; };
+            i = i + 1;
         };
+        // If no known tokens, min_balance stays at MAX -- set to 0
+        if (len == 0) { min_balance = 0; };
 
-        let actual_amount = if (rushed.amount < available) { rushed.amount } else { available };
+        let actual_amount = min_balance;
 
-        // Transfer actual tokens if any
+        // Transfer equal amount of each token to beneficiary
+        let tokens_withdrawn = vector::empty<address>();
         if (actual_amount > 0) {
-            let balance = table::borrow_mut(&mut escrow.balances, rushed.token_metadata);
-            *balance = *balance - actual_amount;
-
             let vault = borrow_global<EscrowVault>(@deadmkt);
             let vault_signer = account::create_signer_with_capability(&vault.signer_cap);
-            let metadata_obj = object::address_to_object<Metadata>(rushed.token_metadata);
-            primary_fungible_store::transfer(&vault_signer, metadata_obj, beneficiary_addr, actual_amount);
+
+            let i = 0;
+            while (i < len) {
+                let token_addr = *vector::borrow(&escrow.known_tokens, i);
+                let balance = table::borrow_mut(&mut escrow.balances, token_addr);
+                *balance = *balance - actual_amount;
+
+                let metadata_obj = object::address_to_object<Metadata>(token_addr);
+                primary_fungible_store::transfer(&vault_signer, metadata_obj, beneficiary_addr, actual_amount);
+                vector::push_back(&mut tokens_withdrawn, token_addr);
+                i = i + 1;
+            };
         };
 
         // Clear pending -- does NOT update last_activity_at (beneficiary action)
@@ -676,8 +694,8 @@ module deadmkt::escrow {
 
         event::emit(WithdrawalExecuted {
             nft_id,
-            token: rushed.token_metadata,
-            amount: actual_amount,
+            amount_per_token: actual_amount,
+            tokens_withdrawn,
             beneficiary: beneficiary_addr,
         });
     }
