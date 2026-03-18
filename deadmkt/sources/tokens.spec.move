@@ -239,35 +239,7 @@ spec deadmkt::tokens {
         ensures global<NftMintState>(caller_addr).first_mint_completed == true;
     }
 
-    // ================================================================
-    // burn_mkt
-    //
-    // Does NOT require escrow registration. Anyone with equal
-    // triples in wallet can burn for SUPRA.
-    // ================================================================
-
-    spec burn_mkt {
-        let caller_addr = signer::address_of(caller);
-
-        aborts_if burn_amount == 0;
-        // FA balance checks: caller must hold burn_amount of each token.
-        // Cannot express FA primary_fungible_store::balance in spec.
-        // Verified in tests: TK-22 (insufficient), TK-20 (full burn).
-
-        ensures global<GlobalMintState>(@deadmkt).circulating_m ==
-            old(global<GlobalMintState>(@deadmkt).circulating_m) - burn_amount;
-        ensures global<GlobalMintState>(@deadmkt).circulating_k ==
-            old(global<GlobalMintState>(@deadmkt).circulating_k) - burn_amount;
-        ensures global<GlobalMintState>(@deadmkt).circulating_t ==
-            old(global<GlobalMintState>(@deadmkt).circulating_t) - burn_amount;
-
-        ensures global<GlobalMintState>(@deadmkt).total_minted_m ==
-            old(global<GlobalMintState>(@deadmkt).total_minted_m);
-        ensures global<GlobalMintState>(@deadmkt).total_minted_k ==
-            old(global<GlobalMintState>(@deadmkt).total_minted_k);
-        ensures global<GlobalMintState>(@deadmkt).total_minted_t ==
-            old(global<GlobalMintState>(@deadmkt).total_minted_t);
-    }
+    // burn_mkt: Removed in DMKT9 -- use burn_from_escrow instead
 
     // ================================================================
     // lock_tokens

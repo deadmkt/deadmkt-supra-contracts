@@ -1048,58 +1048,7 @@ module deadmkt::tokens {
         });
     }
 
-    // ================================================================
-    // burn_mkt
-    // ================================================================
-
-    public entry fun burn_mkt(
-        caller: &signer,
-        burn_amount: u64,
-    ) acquires Treasury, GlobalMintState, TokenCaps {
-        let caller_addr = signer::address_of(caller);
-        let now = timestamp::now_seconds();
-
-        assert!(burn_amount > 0, error::invalid_argument(E_ZERO_AMOUNT));
-
-        // Check FA wallet balances
-        assert!(fa_balance(caller_addr, SYMBOL_EMM) >= burn_amount,
-            error::invalid_state(E_INSUFFICIENT_BALANCE));
-        assert!(fa_balance(caller_addr, SYMBOL_KAY) >= burn_amount,
-            error::invalid_state(E_INSUFFICIENT_BALANCE));
-        assert!(fa_balance(caller_addr, SYMBOL_TEE) >= burn_amount,
-            error::invalid_state(E_INSUFFICIENT_BALANCE));
-
-        let supra_return = burn_amount * 3 * SUPRA_PER_TOKEN_UNIT;
-
-        let treasury = borrow_global<Treasury>(@deadmkt);
-        assert!(
-            coin::balance<SupraCoin>(treasury.addr) >= supra_return,
-            error::invalid_state(E_INSUFFICIENT_TREASURY)
-        );
-
-        // Burn FA tokens from caller
-        fa_burn_from(caller, SYMBOL_EMM, burn_amount);
-        fa_burn_from(caller, SYMBOL_KAY, burn_amount);
-        fa_burn_from(caller, SYMBOL_TEE, burn_amount);
-
-        // Return SUPRA from treasury
-        let treasury_signer =
-            account::create_signer_with_capability(&treasury.signer_cap);
-        coin::transfer<SupraCoin>(&treasury_signer, caller_addr, supra_return);
-
-        // Update circulating supply
-        let gs = borrow_global_mut<GlobalMintState>(@deadmkt);
-        gs.circulating_m = gs.circulating_m - burn_amount;
-        gs.circulating_k = gs.circulating_k - burn_amount;
-        gs.circulating_t = gs.circulating_t - burn_amount;
-
-        event::emit(MktBurned {
-            burner_address: caller_addr,
-            amount_each: burn_amount,
-            supra_returned: supra_return,
-            timestamp: now,
-        });
-    }
+    // burn_mkt: Removed in DMKT9 -- use burn_from_escrow instead
 
     // ================================================================
     // C2: burn_from_escrow -- escrow-to-SUPRA without wallet hop

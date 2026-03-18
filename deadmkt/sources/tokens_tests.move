@@ -711,7 +711,7 @@ module deadmkt::tokens_tests {
     }
 
     // ================================================================
-    // T-TK-20 to T-TK-23: burn_mkt
+    // T-TK-20 to T-TK-23: burn (burn_from_escrow in DMKT9)
     // ================================================================
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
@@ -778,7 +778,7 @@ module deadmkt::tokens_tests {
     }
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
-    #[expected_failure] // E_INSUFFICIENT_BALANCE
+    #[expected_failure] // E_INSUFFICIENT_TRIPLE_BALANCE (escrow min check)
     fun test_tk_22_burn_insufficient(
         framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
     ) acquires TestMintCap {
@@ -789,8 +789,8 @@ module deadmkt::tokens_tests {
         tokens::request_mint(trustee, RATIO_M, RATIO_K, RATIO_T);
         tokens::claim_mint(trustee);
 
-        // Try to burn 400 triples -- only have 300 EMM and 300 KAY
-        tokens::burn_mkt(trustee, RATIO_T);
+        // Try to burn 400 triples -- only have 300 EMM and 300 KAY in escrow
+        tokens::burn_from_escrow(trustee, RATIO_T);
     }
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
@@ -804,7 +804,7 @@ module deadmkt::tokens_tests {
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
 
-        tokens::burn_mkt(trustee, 0);
+        tokens::burn_from_escrow(trustee, 0);
     }
 
     // ================================================================
