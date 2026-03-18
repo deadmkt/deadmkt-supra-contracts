@@ -163,14 +163,6 @@ module deadmkt::escrow {
         timestamp: u64,
     }
 
-    #[event]
-    struct ProfitTransfer has drop, store {
-        nft_id: u64,
-        token: address,
-        amount: u64,
-        beneficiary: address,
-        timestamp: u64,
-    }
 
     #[event]
     /// DMKT9: No token/amount -- rushed withdrawal is now for all triples.
@@ -492,68 +484,6 @@ module deadmkt::escrow {
             token: token_metadata,
             amount,
             trustee: trustee_addr,
-            timestamp: now,
-        });
-    }
-
-    // ================================================================
-    // Entry: Transfer to beneficiary (trustee-initiated profit withdrawal)
-    // ================================================================
-
-    /// Transfer from escrow to the current beneficiary. Trustee-initiated.
-    /// Deprecated in DMKT9: use burn_from_escrow (trustee) or
-    /// claim_all_as_supra (beneficiary) for SUPRA exits instead.
-    public entry fun transfer_to_beneficiary(
-        trustee: &signer,
-        nft_id: u64,
-        token_metadata: address,
-        amount: u64,
-    ) acquires EscrowVault, Escrow, WithdrawalConfig {
-        let trustee_addr = signer::address_of(trustee);
-        let now = timestamp::now_seconds();
-
-        assert!(nft::is_trustee(trustee_addr), error::permission_denied(E_NOT_TRUSTEE));
-        assert!(exists<WithdrawalConfig>(trustee_addr), error::not_found(E_NOT_REGISTERED));
-        assert!(amount > 0, error::invalid_argument(E_ZERO_AMOUNT));
-
-        // Must be active
-        assert!(check_active(trustee_addr), error::invalid_state(E_NOT_ACTIVE));
-
-        // R52: Grace period freeze -- if blocked but enforcement not yet active,
-        // escrow must stay funded for in-flight settlements
-        {
-            let escrow_ref = borrow_global<Escrow>(trustee_addr);
-            if (pool_config::is_blocked(escrow_ref.nft_id)) {
-                assert!(
-                    pool_config::is_enforcement_active(escrow_ref.nft_id),
-                    error::permission_denied(E_BLOCKED_GRACE_PERIOD)
-                );
-            };
-        };
-
-        let escrow = borrow_global_mut<Escrow>(trustee_addr);
-        assert!(
-            table::contains(&escrow.balances, token_metadata),
-            error::not_found(E_INSUFFICIENT_BALANCE)
-        );
-        let balance = table::borrow_mut(&mut escrow.balances, token_metadata);
-        assert!(*balance >= amount, error::invalid_state(E_INSUFFICIENT_BALANCE));
-
-        *balance = *balance - amount;
-        escrow.last_activity_at = now;
-
-        // Resolve current beneficiary and transfer actual tokens
-        let beneficiary = nft::get_beneficiary(nft_id);
-        let vault = borrow_global<EscrowVault>(@deadmkt);
-        let vault_signer = account::create_signer_with_capability(&vault.signer_cap);
-        let metadata_obj = object::address_to_object<Metadata>(token_metadata);
-        primary_fungible_store::transfer(&vault_signer, metadata_obj, beneficiary, amount);
-
-        event::emit(ProfitTransfer {
-            nft_id,
-            token: token_metadata,
-            amount,
-            beneficiary,
             timestamp: now,
         });
     }

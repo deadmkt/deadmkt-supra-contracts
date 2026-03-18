@@ -1,6 +1,6 @@
 [package]
 name = "DeadMKT"
-version = "0.1.8"
+version = "0.1.9"
 authors = ["DeadMKT"]
 
 # Package B: Tokens module (EMM/KAY/TEE, minting, burning, locking, dVRF).

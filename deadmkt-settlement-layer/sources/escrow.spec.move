@@ -122,26 +122,7 @@ spec deadmkt::escrow {
         aborts_if amount == 0 with std::error::invalid_argument(E_ZERO_AMOUNT);
     }
 
-    // ================================================================
-    // transfer_to_beneficiary
-    //
-    // Trustee sends tokens from escrow to beneficiary.
-    // FA tokens move from vault to beneficiary's address.
-    // Updates last_activity_at.
-    // ================================================================
-
-    spec transfer_to_beneficiary(
-        trustee: &signer,
-        nft_id: u64,
-        token_metadata: address,
-        amount: u64,
-    ) {
-        let trustee_addr = signer::address_of(trustee);
-
-        aborts_if !nft::is_trustee(trustee_addr) with std::error::permission_denied(E_NOT_TRUSTEE);
-        aborts_if !exists<WithdrawalConfig>(trustee_addr) with std::error::not_found(E_NOT_REGISTERED);
-        aborts_if amount == 0 with std::error::invalid_argument(E_ZERO_AMOUNT);
-    }
+    // transfer_to_beneficiary: Removed in DMKT9
 
     // ================================================================
     // request_rushed_withdrawal

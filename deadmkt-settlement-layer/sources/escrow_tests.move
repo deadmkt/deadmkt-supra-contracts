@@ -408,55 +408,7 @@ module deadmkt::escrow_tests {
         escrow::deposit(trustee, token_addr, FA_AMOUNT); // E_NOT_REGISTERED
     }
 
-    // ================================================================
-    // T9: Transfer to beneficiary -- happy path
-    // ================================================================
-
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    fun test_t9_transfer_to_beneficiary(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap, TestFAMintRef {
-        let beneficiary_addr = signer::address_of(beneficiary_acct);
-        let nft_id = setup_registered_trader(
-            framework, deployer, trustee, beneficiary_addr,
-        );
-        let token_addr = get_test_token_addr();
-
-        escrow::deposit(trustee, token_addr, FA_AMOUNT);
-        assert!(escrow::get_balance(nft_id, token_addr) == FA_AMOUNT, 900);
-
-        let transfer_amount = FA_AMOUNT / 2;
-        escrow::transfer_to_beneficiary(trustee, nft_id, token_addr, transfer_amount);
-
-        // Escrow balance decreased
-        assert!(escrow::get_balance(nft_id, token_addr) == FA_AMOUNT - transfer_amount, 901);
-
-        // Beneficiary received FA tokens
-        let metadata_obj = object::address_to_object<fungible_asset::Metadata>(token_addr);
-        let ben_balance = primary_fungible_store::balance(beneficiary_addr, metadata_obj);
-        assert!(ben_balance == transfer_amount, 902);
-    }
-
-    // ================================================================
-    // T10: Transfer to beneficiary -- insufficient balance
-    // ================================================================
-
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    #[expected_failure(abort_code = 196618, location = deadmkt::escrow)]
-    fun test_t10_transfer_insufficient(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap, TestFAMintRef {
-        let nft_id = setup_registered_trader(
-            framework, deployer, trustee, signer::address_of(beneficiary_acct),
-        );
-        let token_addr = get_test_token_addr();
-        escrow::deposit(trustee, token_addr, FA_AMOUNT);
-
-        // Try to transfer more than balance
-        escrow::transfer_to_beneficiary(trustee, nft_id, token_addr, FA_AMOUNT + 1); // E_INSUFFICIENT_BALANCE
-    }
+    // T9, T10: Removed -- transfer_to_beneficiary removed in DMKT9
 
     // ================================================================
     // T11: Request rushed withdrawal -- happy path
@@ -781,24 +733,7 @@ module deadmkt::escrow_tests {
     }
 
     // ================================================================
-    // T25: Transfer to beneficiary -- not trustee
-    // ================================================================
-
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE, rando = @0xBAD)]
-    #[expected_failure(abort_code = 327681, location = deadmkt::escrow)]
-    fun test_t25_transfer_not_trustee(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer, rando: &signer,
-    ) acquires TestMintCap, TestFAMintRef {
-        let nft_id = setup_registered_trader(
-            framework, deployer, trustee, signer::address_of(beneficiary_acct),
-        );
-        let token_addr = get_test_token_addr();
-        escrow::deposit(trustee, token_addr, FA_AMOUNT);
-
-        account::create_account_for_test(signer::address_of(rando));
-        escrow::transfer_to_beneficiary(rando, nft_id, token_addr, 1); // E_NOT_TRUSTEE
-    }
+    // T25: Removed -- transfer_to_beneficiary removed in DMKT9
 
     // ================================================================
     // T26: is_active -- freshly registered = active
@@ -1104,23 +1039,7 @@ module deadmkt::escrow_tests {
         escrow::register_trader(trustee, nft_id2, 30, true); // E_NFT_MISMATCH
     }
 
-    // Transfer to beneficiary while inactive (holding period expired)
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    #[expected_failure(abort_code = 196614, location = deadmkt::escrow)]
-    fun test_transfer_while_inactive(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap, TestFAMintRef {
-        let nft_id = setup_registered_trader(
-            framework, deployer, trustee, signer::address_of(beneficiary_acct),
-        );
-        let token_addr = get_test_token_addr();
-        escrow::deposit(trustee, token_addr, FA_AMOUNT);
-
-        // Go inactive
-        advance_time(framework, 30 * SECONDS_PER_DAY + 1);
-        escrow::transfer_to_beneficiary(trustee, nft_id, token_addr, 1); // E_NOT_ACTIVE
-    }
+    // test_transfer_while_inactive: Removed -- transfer_to_beneficiary removed in DMKT9
 
     // ================================================================
     // PRIORITY 3b: Positive verification gaps
@@ -1181,40 +1100,7 @@ module deadmkt::escrow_tests {
         assert!(primary_fungible_store::balance(beneficiary_addr, meta2) == FA_AMOUNT * 2, 4005);
     }
 
-    // Rushed withdrawal: partial amount (available < requested)
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    fun test_rushed_partial_amount(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap, TestFAMintRef {
-        let beneficiary_addr = signer::address_of(beneficiary_acct);
-        let nft_id = setup_registered_trader(
-            framework, deployer, trustee, beneficiary_addr,
-        );
-        let token_addr = get_test_token_addr();
-        escrow::deposit(trustee, token_addr, FA_AMOUNT);
-
-        // Request rushed withdrawal (amount determined at execution time)
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id);
-
-        // During grace, trustee withdraws some via transfer_to_beneficiary
-        let withdraw_amount = FA_AMOUNT / 2;
-        escrow::transfer_to_beneficiary(trustee, nft_id, token_addr, withdraw_amount);
-        let _remaining = FA_AMOUNT - withdraw_amount;
-
-        // Advance past grace (30 batches * 20 blocks/batch + fencepost)
-        advance_blocks(framework, 601);
-
-        // Execute -- should get min(requested, available) = remaining
-        escrow::execute_rushed_withdrawal(beneficiary_acct, nft_id);
-
-        assert!(escrow::get_balance(nft_id, token_addr) == 0, 4100);
-
-        // Beneficiary got both: withdraw_amount + remaining = FA_AMOUNT
-        let metadata_obj = object::address_to_object<fungible_asset::Metadata>(token_addr);
-        let ben_balance = primary_fungible_store::balance(beneficiary_addr, metadata_obj);
-        assert!(ben_balance == FA_AMOUNT, 4101);
-    }
+    // test_rushed_partial_amount: Removed -- used transfer_to_beneficiary (removed in DMKT9)
 
     // Verify get_withdrawal_config after re-registration reflects new values
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
@@ -1286,27 +1172,7 @@ module deadmkt::escrow_tests {
     // R52: Grace period freeze -- withdrawals blocked during grace
     // ================================================================
 
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    #[expected_failure(abort_code = 327700, location = deadmkt::escrow)] // E_BLOCKED_GRACE_PERIOD = 20, permission_denied
-    fun test_r52_transfer_during_grace(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap, TestFAMintRef {
-        let beneficiary_addr = signer::address_of(beneficiary_acct);
-        let nft_id = setup_registered_trader(
-            framework, deployer, trustee, beneficiary_addr,
-        );
-        let token_addr = get_test_token_addr();
-
-        // Deposit funds
-        escrow::deposit(trustee, token_addr, FA_AMOUNT);
-
-        // Block NFT with enforcement far in the future (grace active)
-        pool_config::block_nft_for_test(nft_id, @0xDEAD, 9999);
-
-        // Try transfer_to_beneficiary during grace -- should abort E_BLOCKED_GRACE_PERIOD
-        escrow::transfer_to_beneficiary(trustee, nft_id, token_addr, 100);
-    }
+    // test_r52_transfer_during_grace: Removed -- transfer_to_beneficiary removed in DMKT9
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
     #[expected_failure(abort_code = 327700, location = deadmkt::escrow)] // E_BLOCKED_GRACE_PERIOD = 20, permission_denied
