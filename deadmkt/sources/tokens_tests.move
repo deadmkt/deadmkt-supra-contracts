@@ -611,7 +611,7 @@ module deadmkt::tokens_tests {
     fun test_tk_16_claim_first_mint_testnet(
         framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
     ) acquires TestMintCap {
-        let _nft_id = setup_registered_trader(framework, deployer, trustee,
+        let nft_id = setup_registered_trader(framework, deployer, trustee,
             signer::address_of(ben), EVEN_SUPRA);
 
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
@@ -619,11 +619,10 @@ module deadmkt::tokens_tests {
         // Testnet: hold = 0, claim immediately
         tokens::claim_mint(trustee);
 
-        // Tokens in wallet
-        let trustee_addr = signer::address_of(trustee);
-        assert!(tokens::get_token_balance(trustee_addr, 0) == EVEN_AMOUNT, 1601);
-        assert!(tokens::get_token_balance(trustee_addr, 1) == EVEN_AMOUNT, 1602);
-        assert!(tokens::get_token_balance(trustee_addr, 2) == EVEN_AMOUNT, 1603);
+        // C1: Tokens in escrow (not wallet) after claim_mint
+        assert!(escrow::get_balance(nft_id, tokens::get_metadata_address(0)) == EVEN_AMOUNT, 1601);
+        assert!(escrow::get_balance(nft_id, tokens::get_metadata_address(1)) == EVEN_AMOUNT, 1602);
+        assert!(escrow::get_balance(nft_id, tokens::get_metadata_address(2)) == EVEN_AMOUNT, 1603);
 
         // SUPRA moved PendingMintEscrow -> Treasury
         assert!(tokens::get_pending_escrow_balance() == 0, 1604);
@@ -668,16 +667,16 @@ module deadmkt::tokens_tests {
     fun test_tk_18_claim_334_ratio(
         framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
     ) acquires TestMintCap {
-        let _nft_id = setup_registered_trader(framework, deployer, trustee,
+        let nft_id = setup_registered_trader(framework, deployer, trustee,
             signer::address_of(ben), RATIO_SUPRA);
 
         tokens::request_mint(trustee, RATIO_M, RATIO_K, RATIO_T);
         tokens::claim_mint(trustee);
 
-        let trustee_addr = signer::address_of(trustee);
-        assert!(tokens::get_token_balance(trustee_addr, 0) == RATIO_M, 1801);
-        assert!(tokens::get_token_balance(trustee_addr, 1) == RATIO_K, 1802);
-        assert!(tokens::get_token_balance(trustee_addr, 2) == RATIO_T, 1803);
+        // C1: Tokens in escrow after claim_mint
+        assert!(escrow::get_balance(nft_id, tokens::get_metadata_address(0)) == RATIO_M, 1801);
+        assert!(escrow::get_balance(nft_id, tokens::get_metadata_address(1)) == RATIO_K, 1802);
+        assert!(escrow::get_balance(nft_id, tokens::get_metadata_address(2)) == RATIO_T, 1803);
 
         // Treasury invariant with asymmetric mint
         let (cm, ck, ct) = tokens::get_circulating_supply();
@@ -688,7 +687,7 @@ module deadmkt::tokens_tests {
     fun test_tk_19_claim_after_second_mint(
         framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
     ) acquires TestMintCap {
-        let _nft_id = setup_registered_trader(framework, deployer, trustee,
+        let nft_id = setup_registered_trader(framework, deployer, trustee,
             signer::address_of(ben), EVEN_SUPRA * 3);
 
         // First mint + claim
@@ -703,9 +702,8 @@ module deadmkt::tokens_tests {
         advance_time(framework, SECONDS_PER_DAY + 1);
         tokens::claim_mint(trustee);
 
-        // Should have double the tokens
-        let trustee_addr = signer::address_of(trustee);
-        assert!(tokens::get_token_balance(trustee_addr, 0) == EVEN_AMOUNT * 2, 1901);
+        // C1: Should have double the tokens in escrow
+        assert!(escrow::get_balance(nft_id, tokens::get_metadata_address(0)) == EVEN_AMOUNT * 2, 1901);
 
         // Treasury holds SUPRA for both mints
         assert!(tokens::get_treasury_balance() == EVEN_SUPRA * 2, 1902);
@@ -719,7 +717,7 @@ module deadmkt::tokens_tests {
     fun test_tk_20_burn_even_triples(
         framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
     ) acquires TestMintCap {
-        let _nft_id = setup_registered_trader(framework, deployer, trustee,
+        let nft_id = setup_registered_trader(framework, deployer, trustee,
             signer::address_of(ben), EVEN_SUPRA);
 
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
@@ -728,13 +726,13 @@ module deadmkt::tokens_tests {
         let trustee_addr = signer::address_of(trustee);
         let supra_before = coin::balance<SupraCoin>(trustee_addr);
 
-        // Burn all 330 triples
-        tokens::burn_mkt(trustee, EVEN_AMOUNT);
+        // C2: Burn from escrow (replaces burn_mkt)
+        tokens::burn_from_escrow(trustee, EVEN_AMOUNT);
 
-        // Tokens gone
-        assert!(tokens::get_token_balance(trustee_addr, 0) == 0, 2001);
-        assert!(tokens::get_token_balance(trustee_addr, 1) == 0, 2002);
-        assert!(tokens::get_token_balance(trustee_addr, 2) == 0, 2003);
+        // Escrow empty
+        assert!(escrow::get_balance(nft_id, tokens::get_metadata_address(0)) == 0, 2001);
+        assert!(escrow::get_balance(nft_id, tokens::get_metadata_address(1)) == 0, 2002);
+        assert!(escrow::get_balance(nft_id, tokens::get_metadata_address(2)) == 0, 2003);
 
         // SUPRA returned from treasury
         let supra_after = coin::balance<SupraCoin>(trustee_addr);
@@ -758,21 +756,20 @@ module deadmkt::tokens_tests {
     fun test_tk_21_burn_partial(
         framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
     ) acquires TestMintCap {
-        let _nft_id = setup_registered_trader(framework, deployer, trustee,
+        let nft_id = setup_registered_trader(framework, deployer, trustee,
             signer::address_of(ben), EVEN_SUPRA);
 
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
 
-        // Burn 100 triples (out of 330)
+        // C2: Burn 100 triples from escrow (out of 330)
         let burn_amount: u64 = 10000000; // 100 tokens
-        tokens::burn_mkt(trustee, burn_amount);
+        tokens::burn_from_escrow(trustee, burn_amount);
 
-        let trustee_addr = signer::address_of(trustee);
         let remaining = EVEN_AMOUNT - burn_amount;
-        assert!(tokens::get_token_balance(trustee_addr, 0) == remaining, 2101);
-        assert!(tokens::get_token_balance(trustee_addr, 1) == remaining, 2102);
-        assert!(tokens::get_token_balance(trustee_addr, 2) == remaining, 2103);
+        assert!(escrow::get_balance(nft_id, tokens::get_metadata_address(0)) == remaining, 2101);
+        assert!(escrow::get_balance(nft_id, tokens::get_metadata_address(1)) == remaining, 2102);
+        assert!(escrow::get_balance(nft_id, tokens::get_metadata_address(2)) == remaining, 2103);
 
         // Treasury invariant holds
         let (cm, ck, ct) = tokens::get_circulating_supply();
@@ -828,8 +825,8 @@ module deadmkt::tokens_tests {
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::simulate_vdrf_callback_for_test(1);
 
-        // Burn first batch from wallet BEFORE claiming second batch
-        tokens::burn_mkt(trustee, EVEN_AMOUNT);
+        // C2: Burn first batch from escrow BEFORE claiming second batch
+        tokens::burn_from_escrow(trustee, EVEN_AMOUNT);
 
         // Treasury should be 0 (first batch burned, second not claimed)
         assert!(tokens::get_treasury_balance() == 0, 2401);
@@ -856,11 +853,14 @@ module deadmkt::tokens_tests {
     fun test_tk_25_lock_and_unlock(
         framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
     ) acquires TestMintCap {
-        let _nft_id = setup_registered_trader(framework, deployer, trustee,
+        let nft_id = setup_registered_trader(framework, deployer, trustee,
             signer::address_of(ben), EVEN_SUPRA);
 
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
+
+        // C1: Tokens are in escrow. Withdraw to wallet for lock_tokens.
+        escrow::withdraw_triples_to_wallet(trustee, nft_id, EVEN_AMOUNT);
 
         let trustee_addr = signer::address_of(trustee);
 
@@ -1002,8 +1002,8 @@ module deadmkt::tokens_tests {
         tokens::request_mint(trustee, RATIO_M, RATIO_K, RATIO_T);
         tokens::claim_mint(trustee);
 
-        // Burn 100 triples
-        tokens::burn_mkt(trustee, 10000000);
+        // C2: Burn 100 triples from escrow
+        tokens::burn_from_escrow(trustee, 10000000);
 
         // Burn symmetry: total_minted - circulating is equal for all three
         let (tm, tk, tt) = tokens::get_total_minted();
@@ -1511,11 +1511,14 @@ module deadmkt::tokens_tests {
     fun test_tk_57_unlock_to_wallet(
         framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
     ) acquires TestMintCap {
-        let _nft_id = setup_registered_trader(framework, deployer, trustee,
+        let nft_id = setup_registered_trader(framework, deployer, trustee,
             signer::address_of(ben), EVEN_SUPRA);
 
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
+
+        // C1: Withdraw to wallet for lock_tokens
+        escrow::withdraw_triples_to_wallet(trustee, nft_id, EVEN_AMOUNT);
 
         let trustee_addr = signer::address_of(trustee);
         let emm_before = tokens::get_token_balance(trustee_addr, 0);
@@ -1566,11 +1569,14 @@ module deadmkt::tokens_tests {
     fun test_tk_59_invariant_after_lock_unlock(
         framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
     ) acquires TestMintCap {
-        let _nft_id = setup_registered_trader(framework, deployer, trustee,
+        let nft_id = setup_registered_trader(framework, deployer, trustee,
             signer::address_of(ben), EVEN_SUPRA);
 
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
+
+        // C1: Withdraw to wallet for lock_tokens
+        escrow::withdraw_triples_to_wallet(trustee, nft_id, EVEN_AMOUNT);
 
         tokens::lock_tokens(trustee, 0, 10000000, 3600);
 
@@ -1602,7 +1608,7 @@ module deadmkt::tokens_tests {
         tokens::claim_mint(trustee);
 
         let pending_before = tokens::get_pending_escrow_balance();
-        tokens::burn_mkt(trustee, 10000000);
+        tokens::burn_from_escrow(trustee, 10000000);
         assert!(tokens::get_pending_escrow_balance() == pending_before, 6001);
     }
 
@@ -1652,7 +1658,7 @@ module deadmkt::tokens_tests {
     fun test_tk_63_trigger_mint_claim_after_hold(
         framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
     ) acquires TestMintCap {
-        let _nft_id = setup_registered_trader(framework, deployer, trustee,
+        let nft_id = setup_registered_trader(framework, deployer, trustee,
             signer::address_of(ben), EVEN_SUPRA * 3);
 
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
@@ -1668,8 +1674,8 @@ module deadmkt::tokens_tests {
         // Claim should succeed now
         tokens::claim_mint(trustee);
 
-        let trustee_addr = signer::address_of(trustee);
-        assert!(tokens::get_token_balance(trustee_addr, 0) == EVEN_AMOUNT * 2, 6301);
+        // C1: Both mints in escrow
+        assert!(escrow::get_balance(nft_id, tokens::get_metadata_address(0)) == EVEN_AMOUNT * 2, 6301);
 
         // Treasury holds SUPRA for both mints
         assert!(tokens::get_treasury_balance() == EVEN_SUPRA * 2, 6302);
