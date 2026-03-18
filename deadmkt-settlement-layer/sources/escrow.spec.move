@@ -151,18 +151,16 @@ spec deadmkt::escrow {
     // Mutual exclusion: cannot request if holding period active.
     // ================================================================
 
+    // DMKT9: Simplified -- no token/amount params. Just starts grace clock.
     spec request_rushed_withdrawal(
         beneficiary: &signer,
         nft_id: u64,
-        token_metadata: address,
-        amount: u64,
     ) {
         let beneficiary_addr = signer::address_of(beneficiary);
         let trustee_addr = nft::get_trustee_address(nft_id);
 
         aborts_if nft::get_beneficiary(nft_id) != beneficiary_addr
             with std::error::permission_denied(E_NOT_BENEFICIARY);
-        aborts_if amount == 0 with std::error::invalid_argument(E_ZERO_AMOUNT);
         aborts_if !exists<WithdrawalConfig>(trustee_addr);
 
         // Mutual exclusion & uniqueness
