@@ -1102,6 +1102,64 @@ module deadmkt::tokens {
     }
 
     // ================================================================
+    // C2: burn_from_escrow -- escrow-to-SUPRA without wallet hop
+    // ================================================================
+
+    /// Withdraw equal amounts of all three tokens from escrow, burn them,
+    /// and return SUPRA to the caller. Tokens briefly exist in the trustee
+    /// wallet within this transaction but are burned atomically.
+    ///
+    /// This replaces the old workflow of withdraw_triples_to_wallet +
+    /// burn_mkt as two separate transactions.
+    public entry fun burn_from_escrow(
+        caller: &signer,
+        burn_amount: u64,
+    ) acquires Treasury, GlobalMintState, TokenCaps {
+        let caller_addr = signer::address_of(caller);
+        let now = timestamp::now_seconds();
+
+        assert!(burn_amount > 0, error::invalid_argument(E_ZERO_AMOUNT));
+
+        // Step 1: Get caller's nft_id
+        let (has_nft, nft_id) = nft::get_trustee_nft_id(caller_addr);
+        assert!(has_nft, error::not_found(E_NOT_REGISTERED));
+
+        // Step 2: Withdraw equal triples from escrow to wallet
+        // This calls escrow::withdraw_triples_to_wallet which validates
+        // trustee status, active state, grace period, and balance sufficiency
+        escrow::withdraw_triples_to_wallet(caller, nft_id, burn_amount);
+
+        // Step 3: Burn from wallet (tokens now in trustee's primary store)
+        fa_burn_from(caller, SYMBOL_EMM, burn_amount);
+        fa_burn_from(caller, SYMBOL_KAY, burn_amount);
+        fa_burn_from(caller, SYMBOL_TEE, burn_amount);
+
+        // Step 4: Return SUPRA from treasury
+        let supra_return = burn_amount * 3 * SUPRA_PER_TOKEN_UNIT;
+        let treasury = borrow_global<Treasury>(@deadmkt);
+        assert!(
+            coin::balance<SupraCoin>(treasury.addr) >= supra_return,
+            error::invalid_state(E_INSUFFICIENT_TREASURY)
+        );
+        let treasury_signer =
+            account::create_signer_with_capability(&treasury.signer_cap);
+        coin::transfer<SupraCoin>(&treasury_signer, caller_addr, supra_return);
+
+        // Step 5: Update circulating supply
+        let gs = borrow_global_mut<GlobalMintState>(@deadmkt);
+        gs.circulating_m = gs.circulating_m - burn_amount;
+        gs.circulating_k = gs.circulating_k - burn_amount;
+        gs.circulating_t = gs.circulating_t - burn_amount;
+
+        event::emit(MktBurned {
+            burner_address: caller_addr,
+            amount_each: burn_amount,
+            supra_returned: supra_return,
+            timestamp: now,
+        });
+    }
+
+    // ================================================================
     // lock_tokens
     // ================================================================
 
