@@ -542,7 +542,7 @@ module deadmkt::escrow {
     /// Withdraws min(all token balances) of each token to beneficiary wallet.
     /// Amount determined at execution time -- may differ from request time
     /// if trustee moved funds during grace period.
-    public entry fun execute_rushed_withdrawal(
+    public fun execute_rushed_withdrawal(
         beneficiary: &signer,
         nft_id: u64,
     ) acquires EscrowVault, Escrow, WithdrawalConfig {
@@ -731,7 +731,7 @@ module deadmkt::escrow {
     /// All tokens transferred in one tx. Config resets ONCE at the end.
     /// (Previous per-token design had MONEY_PATH_AUDIT 5B bug -- config
     /// reset after first token blocked subsequent claims.)
-    public entry fun claim_all(
+    public fun claim_all(
         beneficiary: &signer,
         nft_id: u64,
     ) acquires EscrowVault, Escrow, WithdrawalConfig {
@@ -922,7 +922,7 @@ module deadmkt::escrow {
     // to the trustee's wallet so they can be burned via tokens::burn_mkt.
     // Only succeeds if ALL known tokens have sufficient balance.
 
-    public entry fun withdraw_triples_to_wallet(
+    public fun withdraw_triples_to_wallet(
         trustee: &signer,
         nft_id: u64,
         amount: u64,

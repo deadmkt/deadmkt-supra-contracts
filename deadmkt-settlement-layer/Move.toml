@@ -1,6 +1,6 @@
 [package]
 name = "DeadMKT_Settlement"
-version = "0.1.9"
+version = "0.1.10"
 authors = ["DeadMKT"]
 
 # Package A: Core settlement layer.
