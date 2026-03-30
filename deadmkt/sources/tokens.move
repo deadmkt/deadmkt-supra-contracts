@@ -24,7 +24,7 @@ module deadmkt::tokens {
     use supra_framework::coin;
     use supra_framework::supra_coin::SupraCoin;
     use supra_framework::object;
-    use supra_framework::fungible_asset::{Self, MintRef, BurnRef, Metadata};
+    use supra_framework::fungible_asset::{Self, FungibleAsset, MintRef, BurnRef, Metadata};
     use supra_framework::primary_fungible_store;
     use supra_framework::event;
 
@@ -291,6 +291,7 @@ module deadmkt::tokens {
     #[event]
     struct MktBurned has drop, store {
         burner_address: address,
+        recipient_address: address,  // who receives the SUPRA (trustee or beneficiary)
         amount_each: u64,
         supra_returned: u64,
         timestamp: u64,
@@ -545,6 +546,18 @@ module deadmkt::tokens {
         } else {
             let fa = fungible_asset::mint(&caps.tee_mint_ref, amount);
             primary_fungible_store::deposit(addr, fa);
+        };
+    }
+
+    /// Burns a FungibleAsset directly using the appropriate burn ref.
+    fun fa_burn(fa: FungibleAsset, symbol: u8) acquires TokenCaps {
+        let caps = borrow_global<TokenCaps>(@deadmkt);
+        if (symbol == SYMBOL_EMM) {
+            fungible_asset::burn(&caps.emm_burn_ref, fa);
+        } else if (symbol == SYMBOL_KAY) {
+            fungible_asset::burn(&caps.kay_burn_ref, fa);
+        } else {
+            fungible_asset::burn(&caps.tee_burn_ref, fa);
         };
     }
 
@@ -1094,37 +1107,20 @@ module deadmkt::tokens {
     // C2: burn_from_escrow -- escrow-to-SUPRA without wallet hop
     // ================================================================
 
-    /// Withdraw equal amounts of all three tokens from escrow, burn them,
-    /// and return SUPRA to the caller. Tokens briefly exist in the trustee
-    /// wallet within this transaction but are burned atomically.
-    ///
-    /// This replaces the old workflow of withdraw_triples_to_wallet +
-    /// burn_mkt as two separate transactions.
+    /// Burn equal triples from escrow, return SUPRA to trustee.
+    /// Tokens are debited from escrow and burned directly -- never touch wallet.
+    /// Use this for gas recovery or position reduction.
     public entry fun burn_from_escrow(
         caller: &signer,
         burn_amount: u64,
     ) acquires Treasury, GlobalMintState, TokenCaps {
         let caller_addr = signer::address_of(caller);
-        let now = timestamp::now_seconds();
+        assert!(escrow::is_registered(caller_addr),
+            error::permission_denied(E_NOT_REGISTERED));
 
-        assert!(burn_amount > 0, error::invalid_argument(E_ZERO_AMOUNT));
+        let supra_return = burn_triples_from_escrow(caller_addr, burn_amount);
 
-        // Step 1: Get caller's nft_id
-        let (has_nft, nft_id) = nft::get_trustee_nft_id(caller_addr);
-        assert!(has_nft, error::not_found(E_NOT_REGISTERED));
-
-        // Step 2: Withdraw equal triples from escrow to wallet
-        // This calls escrow::withdraw_triples_to_wallet which validates
-        // trustee status, active state, grace period, and balance sufficiency
-        escrow::withdraw_triples_to_wallet(caller, nft_id, burn_amount);
-
-        // Step 3: Burn from wallet (tokens now in trustee's primary store)
-        fa_burn_from(caller, SYMBOL_EMM, burn_amount);
-        fa_burn_from(caller, SYMBOL_KAY, burn_amount);
-        fa_burn_from(caller, SYMBOL_TEE, burn_amount);
-
-        // Step 4: Return SUPRA from treasury
-        let supra_return = burn_amount * 3 * SUPRA_PER_TOKEN_UNIT;
+        // Return SUPRA to trustee (for gas)
         let treasury = borrow_global<Treasury>(@deadmkt);
         assert!(
             coin::balance<SupraCoin>(treasury.addr) >= supra_return,
@@ -1134,18 +1130,79 @@ module deadmkt::tokens {
             account::create_signer_with_capability(&treasury.signer_cap);
         coin::transfer<SupraCoin>(&treasury_signer, caller_addr, supra_return);
 
-        // Step 5: Update circulating supply
+        event::emit(MktBurned {
+            burner_address: caller_addr,
+            recipient_address: caller_addr,
+            amount_each: burn_amount,
+            supra_returned: supra_return,
+            timestamp: timestamp::now_seconds(),
+        });
+    }
+
+    /// Burn equal triples from escrow, return SUPRA to beneficiary.
+    /// Trustee initiates the burn, but SUPRA goes to the beneficiary.
+    /// Use this for profit distribution.
+    public entry fun burn_to_beneficiary(
+        caller: &signer,
+        burn_amount: u64,
+    ) acquires Treasury, GlobalMintState, TokenCaps {
+        let caller_addr = signer::address_of(caller);
+        assert!(escrow::is_registered(caller_addr),
+            error::permission_denied(E_NOT_REGISTERED));
+
+        let (_, nft_id) = nft::get_trustee_nft_id(caller_addr);
+        let beneficiary_addr = nft::get_beneficiary(nft_id);
+
+        let supra_return = burn_triples_from_escrow(caller_addr, burn_amount);
+
+        // Return SUPRA to beneficiary (profit payout)
+        let treasury = borrow_global<Treasury>(@deadmkt);
+        assert!(
+            coin::balance<SupraCoin>(treasury.addr) >= supra_return,
+            error::invalid_state(E_INSUFFICIENT_TREASURY)
+        );
+        let treasury_signer =
+            account::create_signer_with_capability(&treasury.signer_cap);
+        coin::transfer<SupraCoin>(&treasury_signer, beneficiary_addr, supra_return);
+
+        event::emit(MktBurned {
+            burner_address: caller_addr,
+            recipient_address: beneficiary_addr,
+            amount_each: burn_amount,
+            supra_returned: supra_return,
+            timestamp: timestamp::now_seconds(),
+        });
+    }
+
+    /// Shared burn logic: debit equal triples from escrow, burn them,
+    /// update circulating supply. Returns the SUPRA amount to distribute.
+    fun burn_triples_from_escrow(
+        trustee_addr: address,
+        burn_amount: u64,
+    ): u64 acquires TokenCaps, GlobalMintState {
+        assert!(burn_amount > 0, error::invalid_argument(E_ZERO_AMOUNT));
+
+        // Debit and burn each token directly from escrow
+        let emm_meta = get_metadata_address(SYMBOL_EMM);
+        let kay_meta = get_metadata_address(SYMBOL_KAY);
+        let tee_meta = get_metadata_address(SYMBOL_TEE);
+
+        let emm_fa = escrow::debit_escrow(trustee_addr, emm_meta, burn_amount);
+        let kay_fa = escrow::debit_escrow(trustee_addr, kay_meta, burn_amount);
+        let tee_fa = escrow::debit_escrow(trustee_addr, tee_meta, burn_amount);
+
+        fa_burn(emm_fa, SYMBOL_EMM);
+        fa_burn(kay_fa, SYMBOL_KAY);
+        fa_burn(tee_fa, SYMBOL_TEE);
+
+        // Update circulating supply
         let gs = borrow_global_mut<GlobalMintState>(@deadmkt);
         gs.circulating_m = gs.circulating_m - burn_amount;
         gs.circulating_k = gs.circulating_k - burn_amount;
         gs.circulating_t = gs.circulating_t - burn_amount;
 
-        event::emit(MktBurned {
-            burner_address: caller_addr,
-            amount_each: burn_amount,
-            supra_returned: supra_return,
-            timestamp: now,
-        });
+        // Return SUPRA value
+        burn_amount * 3 * SUPRA_PER_TOKEN_UNIT
     }
 
     // ================================================================
@@ -1221,6 +1278,7 @@ module deadmkt::tokens {
 
             event::emit(MktBurned {
                 burner_address: beneficiary_addr,
+                recipient_address: beneficiary_addr,
                 amount_each: burn_amount,
                 supra_returned: supra_return,
                 timestamp: now,
@@ -1299,6 +1357,7 @@ module deadmkt::tokens {
 
             event::emit(MktBurned {
                 burner_address: beneficiary_addr,
+                recipient_address: beneficiary_addr,
                 amount_each: burn_amount,
                 supra_returned: supra_return,
                 timestamp: now,
