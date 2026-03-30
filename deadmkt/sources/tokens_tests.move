@@ -1911,4 +1911,57 @@ module deadmkt::tokens_tests {
         // Third mint should fail with E_HAS_PENDING_MINT
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
     }
+
+    // ================================================================
+    // T-TK-66: validate_amounts rejects mint below min_trade_quantity
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
+    #[expected_failure] // E_AMOUNT_BELOW_TRADE_MIN
+    fun test_tk_66_mint_below_trade_minimum(
+        framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
+    ) acquires TestMintCap {
+        let _nft_id = setup_registered_trader(framework, deployer, trustee,
+            signer::address_of(ben), EVEN_SUPRA);
+
+        // Set min_trade_quantity to 10 tokens (1000000 raw)
+        pool_config::update_min_trade_quantity(deployer, 1000000);
+
+        // Try to mint 3/3/4 tokens (300000/300000/400000) -- below minimum
+        tokens::request_mint(trustee, 300000, 300000, 400000);
+    }
+
+    // ================================================================
+    // T-TK-67: validate_amounts passes when min_trade_quantity is 0
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
+    fun test_tk_67_mint_with_zero_minimum(
+        framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
+    ) acquires TestMintCap {
+        let _nft_id = setup_registered_trader(framework, deployer, trustee,
+            signer::address_of(ben), EVEN_SUPRA);
+
+        // min_trade_quantity defaults to 0 -- no constraint
+        assert!(pool_config::get_min_trade_quantity() == 0, 6701);
+        tokens::request_mint(trustee, 300000, 300000, 400000);
+    }
+
+    // ================================================================
+    // T-TK-68: validate_amounts passes when amounts >= min_trade_quantity
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
+    fun test_tk_68_mint_above_trade_minimum(
+        framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
+    ) acquires TestMintCap {
+        let _nft_id = setup_registered_trader(framework, deployer, trustee,
+            signer::address_of(ben), EVEN_SUPRA);
+
+        // Set min to 10 tokens (1000000 raw)
+        pool_config::update_min_trade_quantity(deployer, 1000000);
+
+        // Mint 33/33/33 tokens (3300000 each) -- well above minimum
+        tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
+    }
 }

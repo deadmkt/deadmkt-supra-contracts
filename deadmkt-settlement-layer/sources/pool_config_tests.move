@@ -998,4 +998,30 @@ module deadmkt::pool_config_tests {
         pool_config::auto_tune_sweep();
         assert!(pool_config::get_sweep_batch_size() == 10, 9902);
     }
+
+    // ================================================================
+    // TradeConfig: min_trade_quantity (T-TC-01 to T-TC-03)
+    // ================================================================
+
+    // T-TC-01: default is 0, admin can update, view reads back
+    #[test(framework = @0x1, deployer = @deadmkt)]
+    fun test_tc_01_min_trade_quantity_default_and_update(framework: &signer, deployer: &signer) {
+        setup_test(framework, deployer);
+        assert!(pool_config::get_min_trade_quantity() == 0, 10001);
+
+        pool_config::update_min_trade_quantity(deployer, 10000000);
+        assert!(pool_config::get_min_trade_quantity() == 10000000, 10002);
+
+        // Can set back to 0 (disable)
+        pool_config::update_min_trade_quantity(deployer, 0);
+        assert!(pool_config::get_min_trade_quantity() == 0, 10003);
+    }
+
+    // T-TC-02: non-admin rejected
+    #[test(framework = @0x1, deployer = @deadmkt, rando = @0xBAD)]
+    #[expected_failure]
+    fun test_tc_02_min_trade_quantity_not_admin(framework: &signer, deployer: &signer, rando: &signer) {
+        setup_test(framework, deployer);
+        pool_config::update_min_trade_quantity(rando, 100000);
+    }
 }
