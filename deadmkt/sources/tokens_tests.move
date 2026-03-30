@@ -347,15 +347,18 @@ module deadmkt::tokens_tests {
     }
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
-    #[expected_failure] // E_HAS_PENDING_MINT
+    #[expected_failure] // E_HAS_PENDING_MINT (hold still active)
     fun test_tk_07_reject_double_mint(
         framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
     ) acquires TestMintCap {
         let _nft_id = setup_registered_trader(framework, deployer, trustee,
             signer::address_of(ben), EVEN_SUPRA * 2);
 
+        // Set non-zero first mint hold so the pending is NOT auto-claimable
+        tokens::update_mint_config(deployer, 86400, 100, 518400, 10800, false);
+
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
-        // Second mint should fail -- has unclaimed pending
+        // Second mint should fail -- hold still active, can't auto-claim
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
     }
 
@@ -1852,5 +1855,60 @@ module deadmkt::tokens_tests {
         assert!(emm != kay, 7004);
         assert!(kay != tee, 7005);
         assert!(tee != emm, 7006);
+    }
+
+    // ================================================================
+    // T-TK-64: request_mint auto-claims expired pending mint
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
+    fun test_tk_64_request_mint_auto_claims_expired(
+        framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
+    ) acquires TestMintCap {
+        let nft_id = setup_registered_trader(framework, deployer, trustee,
+            signer::address_of(ben), EVEN_SUPRA * 3);
+
+        // First mint (hold=0 in test config, claimable immediately)
+        tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
+
+        // Second request_mint should auto-claim the first, then trigger vDRF
+        tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
+
+        // The first mint should have been auto-claimed -- tokens in escrow
+        let emm_meta = tokens::get_metadata_address(0);
+        assert!(escrow::get_balance(nft_id, emm_meta) == EVEN_AMOUNT, 6401);
+
+        // Treasury holds SUPRA from the auto-claimed first mint
+        assert!(tokens::get_treasury_balance() == EVEN_SUPRA, 6403);
+
+        // New vDRF should be pending (state == 1 = VDRF_PENDING)
+        let (state, _, _, _, _) = tokens::get_mint_state();
+        assert!(state == 1, 6402);
+    }
+
+    // ================================================================
+    // T-TK-65: request_mint still rejects active hold (non-first mint)
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
+    #[expected_failure] // E_HAS_PENDING_MINT (hold still active)
+    fun test_tk_65_request_mint_rejects_active_hold(
+        framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
+    ) acquires TestMintCap {
+        let _nft_id = setup_registered_trader(framework, deployer, trustee,
+            signer::address_of(ben), EVEN_SUPRA * 3);
+
+        // First mint + claim (hold=0 in test)
+        tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
+        tokens::claim_mint(trustee);
+
+        // Second mint: triggers vDRF
+        tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
+        // Resolve with roll=1 (1-day hold)
+        tokens::simulate_vdrf_callback_for_test(1);
+
+        // Now has pending with 1-day hold -- NOT expired
+        // Third mint should fail with E_HAS_PENDING_MINT
+        tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
     }
 }
