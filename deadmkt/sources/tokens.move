@@ -1310,7 +1310,9 @@ module deadmkt::tokens {
     // lock_tokens
     // ================================================================
 
-    public entry fun lock_tokens(
+    /// Lock tokens directly from escrow into the vault.
+    /// Tokens never pass through the wallet.
+    public entry fun lock_from_escrow(
         caller: &signer,
         symbol: u8,
         amount: u64,
@@ -1330,19 +1332,13 @@ module deadmkt::tokens {
         assert!(min_duration_secs <= lock_config.max_lock_duration_secs,
             error::invalid_argument(E_LOCK_TOO_LONG));
 
-        // Check caller has sufficient FA balance
-        assert!(fa_balance(caller_addr, symbol) >= amount,
-            error::invalid_state(E_INSUFFICIENT_BALANCE));
+        // Withdraw FA from escrow directly (no wallet hop)
+        let meta_addr = get_metadata_address(symbol);
+        let fa = escrow::debit_escrow(caller_addr, meta_addr, amount);
 
-        // Withdraw FA from caller's primary store, deposit to vault
-        let caps = borrow_global<TokenCaps>(@deadmkt);
-        let vault = borrow_global<LockVault>(@deadmkt);
-        let meta_addr = if (symbol == SYMBOL_EMM) { caps.emm_metadata_addr }
-            else if (symbol == SYMBOL_KAY) { caps.kay_metadata_addr }
-            else { caps.tee_metadata_addr };
-        let meta_obj = object::address_to_object<Metadata>(meta_addr);
-        let fa = primary_fungible_store::withdraw(caller, meta_obj, amount);
-        primary_fungible_store::deposit(vault.addr, fa);
+        // Deposit FA into lock vault
+        let lock_vault = borrow_global<LockVault>(@deadmkt);
+        primary_fungible_store::deposit(lock_vault.addr, fa);
 
         let unlock_at = now + min_duration_secs;
 
@@ -1368,10 +1364,12 @@ module deadmkt::tokens {
     }
 
     // ================================================================
-    // unlock_tokens
+    // unlock_to_escrow
     // ================================================================
 
-    public entry fun unlock_tokens(
+    /// Unlock tokens from vault directly back into escrow.
+    /// Tokens never pass through the wallet.
+    public entry fun unlock_to_escrow(
         caller: &signer,
         lock_index: u64,
     ) acquires TokenVault, TokenCaps, LockVault {
@@ -1395,7 +1393,7 @@ module deadmkt::tokens {
         let amount = lock.amount;
         lock.claimed = true;
 
-        // Withdraw FA from vault resource account, deposit to caller
+        // Withdraw FA from lock vault
         let caps = borrow_global<TokenCaps>(@deadmkt);
         let lock_vault = borrow_global<LockVault>(@deadmkt);
         let meta_addr = if (symbol == SYMBOL_EMM) { caps.emm_metadata_addr }
@@ -1404,7 +1402,9 @@ module deadmkt::tokens {
         let meta_obj = object::address_to_object<Metadata>(meta_addr);
         let vault_signer = account::create_signer_with_capability(&lock_vault.signer_cap);
         let fa = primary_fungible_store::withdraw(&vault_signer, meta_obj, amount);
-        primary_fungible_store::deposit(caller_addr, fa);
+
+        // Deposit directly into escrow (not wallet)
+        escrow::credit_escrow(caller_addr, meta_addr, fa);
 
         event::emit(TokenUnlocked {
             trustee_address: caller_addr,
