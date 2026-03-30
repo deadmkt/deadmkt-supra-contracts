@@ -1099,81 +1099,9 @@ module deadmkt::escrow {
         pool_config::record_heartbeat(nft_id);
     }
 
-    // ================================================================
-    // Profit sweep: withdraw equal amounts of all tokens to trustee wallet
-    // ================================================================
-    //
-    // Called by the node's profit-taking loop. Moves tokens from escrow
-    // to the trustee's wallet so they can be burned via tokens::burn_mkt.
-    // Only succeeds if ALL known tokens have sufficient balance.
-
-    public fun withdraw_triples_to_wallet(
-        trustee: &signer,
-        nft_id: u64,
-        amount: u64,
-    ) acquires EscrowVault, Escrow, WithdrawalConfig {
-        let trustee_addr = signer::address_of(trustee);
-        let now = timestamp::now_seconds();
-
-        assert!(nft::is_trustee(trustee_addr), error::permission_denied(E_NOT_TRUSTEE));
-        assert!(exists<WithdrawalConfig>(trustee_addr), error::not_found(E_NOT_REGISTERED));
-        assert!(amount > 0, error::invalid_argument(E_ZERO_AMOUNT));
-        assert!(check_active(trustee_addr), error::invalid_state(E_NOT_ACTIVE));
-
-        // R52: Grace period freeze
-        {
-            let escrow_ref = borrow_global<Escrow>(trustee_addr);
-            if (pool_config::is_blocked(escrow_ref.nft_id)) {
-                assert!(
-                    pool_config::is_enforcement_active(escrow_ref.nft_id),
-                    error::permission_denied(E_BLOCKED_GRACE_PERIOD)
-                );
-            };
-        };
-
-        let escrow = borrow_global_mut<Escrow>(trustee_addr);
-        assert!(
-            nft_id == escrow.nft_id,
-            error::invalid_argument(E_NFT_MISMATCH)
-        );
-
-        // Verify ALL known tokens have sufficient balance
-        let len = vector::length(&escrow.known_tokens);
-        let i = 0;
-        while (i < len) {
-            let token_addr = *vector::borrow(&escrow.known_tokens, i);
-            let bal = *table::borrow(&escrow.balances, token_addr);
-            assert!(bal >= amount, error::invalid_state(E_INSUFFICIENT_TRIPLE_BALANCE));
-            i = i + 1;
-        };
-
-        // Deduct and transfer each token to trustee wallet
-        let vault = borrow_global<EscrowVault>(@deadmkt);
-        let vault_signer = account::create_signer_with_capability(&vault.signer_cap);
-        let swept_tokens = vector::empty<address>();
-
-        let i = 0;
-        while (i < len) {
-            let token_addr = *vector::borrow(&escrow.known_tokens, i);
-            let balance = table::borrow_mut(&mut escrow.balances, token_addr);
-            *balance = *balance - amount;
-
-            let metadata_obj = object::address_to_object<Metadata>(token_addr);
-            primary_fungible_store::transfer(&vault_signer, metadata_obj, trustee_addr, amount);
-            vector::push_back(&mut swept_tokens, token_addr);
-            i = i + 1;
-        };
-
-        escrow.last_activity_at = now;
-
-        event::emit(ProfitSweep {
-            nft_id,
-            burn_amount_per_token: amount,
-            tokens_swept: swept_tokens,
-            trustee: trustee_addr,
-            timestamp: now,
-        });
-    }
+    // withdraw_triples_to_wallet: Removed in DMKT11.
+    // All token paths now use debit_escrow (friend) -- tokens never leave escrow to wallet.
+    // See: burn_from_escrow, lock_from_escrow, claim_all_as_supra, rushed_withdrawal_as_supra.
 
     // ================================================================
     // View functions
