@@ -76,4 +76,4 @@ SUPRA_PER_TOKEN_UNIT = 100
 
 ### Project planning
 - Contract API reference: ~/Projects/planning/reference/CONTRACT_API_REFERENCE.md
-- Post-deploy commands: ~/Projects/planning/archive/dmkt8-planning/DMKT8_POST_DEPLOY.md
+- Post-deploy runbook: ~/Projects/planning/reference/POST_DEPLOY_RUNBOOK.md
