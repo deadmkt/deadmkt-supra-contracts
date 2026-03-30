@@ -1591,6 +1591,38 @@ module deadmkt::tokens_tests {
     }
 
     // ================================================================
+    // T-TK-59b: lock/unlock never puts tokens in wallet
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
+    fun test_tk_59b_lock_unlock_no_wallet(
+        framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
+    ) acquires TestMintCap {
+        let _nft_id = setup_registered_trader(framework, deployer, trustee,
+            signer::address_of(ben), EVEN_SUPRA);
+
+        tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
+        tokens::claim_mint(trustee);
+
+        let trustee_addr = signer::address_of(trustee);
+
+        // Wallet should be empty (C1: claim_mint deposits to escrow)
+        assert!(tokens::get_token_balance(trustee_addr, 0) == 0, 5910);
+
+        // Lock from escrow
+        tokens::lock_from_escrow(trustee, 0, 10000000, 3600);
+
+        // Wallet still empty after lock
+        assert!(tokens::get_token_balance(trustee_addr, 0) == 0, 5911);
+
+        advance_time(framework, 3601);
+        tokens::unlock_to_escrow(trustee, 0);
+
+        // Wallet still empty after unlock (tokens went back to escrow)
+        assert!(tokens::get_token_balance(trustee_addr, 0) == 0, 5912);
+    }
+
+    // ================================================================
     // T-TK-60: Burn does not affect PendingMintEscrow
     // ================================================================
 
