@@ -30,7 +30,7 @@ module deadmkt::escrow {
     use supra_framework::timestamp;
     use supra_framework::event;
     use supra_framework::object;
-    use supra_framework::fungible_asset::Metadata;
+    use supra_framework::fungible_asset::{Self, Metadata, FungibleAsset};
     use supra_framework::primary_fungible_store;
 
     use aptos_std::table::{Self, Table};
@@ -43,6 +43,7 @@ module deadmkt::escrow {
     // ================================================================
 
     friend deadmkt::settlement;
+    friend deadmkt::tokens;
 
     // ================================================================
     // Error codes
@@ -867,6 +868,37 @@ module deadmkt::escrow {
             amount,
             timestamp: now,
         });
+    }
+
+    /// Debit a single token from a trustee's escrow and return the FA.
+    /// Called by tokens module for lock_from_escrow and burn operations.
+    /// The caller MUST consume the returned FungibleAsset (burn, lock, etc).
+    public(friend) fun debit_escrow(
+        trustee_addr: address,
+        token_metadata: address,
+        amount: u64,
+    ): FungibleAsset acquires Escrow, EscrowVault {
+        let now = timestamp::now_seconds();
+
+        assert!(exists<Escrow>(trustee_addr), error::not_found(E_NOT_REGISTERED));
+        assert!(amount > 0, error::invalid_argument(E_ZERO_AMOUNT));
+
+        // Debit balance
+        let escrow = borrow_global_mut<Escrow>(trustee_addr);
+        assert!(
+            table::contains(&escrow.balances, token_metadata),
+            error::not_found(E_INSUFFICIENT_BALANCE)
+        );
+        let balance = table::borrow_mut(&mut escrow.balances, token_metadata);
+        assert!(*balance >= amount, error::invalid_state(E_INSUFFICIENT_BALANCE));
+        *balance = *balance - amount;
+        escrow.last_activity_at = now;
+
+        // Withdraw FA from vault
+        let vault = borrow_global<EscrowVault>(@deadmkt);
+        let vault_signer = account::create_signer_with_capability(&vault.signer_cap);
+        let metadata_obj = object::address_to_object<Metadata>(token_metadata);
+        primary_fungible_store::withdraw(&vault_signer, metadata_obj, amount)
     }
 
     // ================================================================
