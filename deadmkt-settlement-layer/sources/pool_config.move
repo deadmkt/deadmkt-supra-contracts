@@ -51,6 +51,7 @@ module deadmkt::pool_config {
     const E_PENDING_TRANSFER_EXISTS: u64 = 18;
     const E_TIMEOUT_TOO_SHORT: u64 = 19;
     const E_INTERVAL_TOO_HIGH: u64 = 20;
+    const E_MIN_TRADE_ZERO: u64 = 21;
 
     // ================================================================
     // Constants
@@ -161,6 +162,13 @@ module deadmkt::pool_config {
         recommended_interval: u64,        // on-chain heartbeat interval (default 10)
         sweep_cursor: u64,                // partial sweep position in active_nfts
         sweep_batch_size: u64,            // entries checked per block (default 50)
+    }
+
+    /// Global trade minimum. Enforced in settlement (fill_quantity) and
+    /// token minting (each token amount). Single source of truth --
+    /// replaces per-pair min_quantity as the authoritative floor.
+    struct TradeConfig has key {
+        min_trade_quantity: u64,  // raw token units (5 decimals). 0 = no minimum.
     }
 
     // ================================================================
@@ -282,6 +290,13 @@ module deadmkt::pool_config {
         timestamp: u64,
     }
 
+    #[event]
+    struct TradeConfigUpdated has drop, store {
+        min_trade_quantity: u64,
+        updated_by: address,
+        timestamp: u64,
+    }
+
     // ================================================================
     // init_module
     // ================================================================
@@ -343,6 +358,10 @@ module deadmkt::pool_config {
             recommended_interval: 10,
             sweep_cursor: 0,
             sweep_batch_size: 50,
+        });
+
+        move_to(deployer, TradeConfig {
+            min_trade_quantity: 0,  // 0 = no minimum (testnet default)
         });
     }
 
@@ -1085,6 +1104,27 @@ module deadmkt::pool_config {
         });
     }
 
+    /// Update global minimum trade/mint quantity. Admin only.
+    /// Enforced in settlement::settle_match and tokens::validate_amounts.
+    /// Set to 0 to disable (testnet). Set to 10000000 for 100-token minimum (mainnet).
+    public entry fun update_min_trade_quantity(
+        admin: &signer,
+        min_trade_quantity: u64,
+    ) acquires AdminConfig, TradeConfig {
+        let admin_addr = signer::address_of(admin);
+        let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
+
+        let trade_config = borrow_global_mut<TradeConfig>(@deadmkt);
+        trade_config.min_trade_quantity = min_trade_quantity;
+
+        event::emit(TradeConfigUpdated {
+            min_trade_quantity,
+            updated_by: admin_addr,
+            timestamp: timestamp::now_seconds(),
+        });
+    }
+
     // ================================================================
     // View functions -- CONSENSUS CRITICAL
     // R59: get_batch_params() and get_current_batch_id() trigger lazy
@@ -1334,6 +1374,11 @@ module deadmkt::pool_config {
         let blocked = borrow_global<BlockedRegistry>(@deadmkt);
         let r = table::borrow(&blocked.records, nft_id);
         (r.reporter, r.batch_id, r.pool_id, r.blocked_at_batch, r.enforcement_at_batch, r.commit_count)
+    }
+
+    #[view]
+    public fun get_min_trade_quantity(): u64 acquires TradeConfig {
+        borrow_global<TradeConfig>(@deadmkt).min_trade_quantity
     }
 
     // ================================================================
