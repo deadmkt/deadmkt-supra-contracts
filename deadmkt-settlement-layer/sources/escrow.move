@@ -823,6 +823,134 @@ module deadmkt::escrow {
         });
     }
 
+    /// Authorize a beneficiary claim_all and return the max burnable triple amount.
+    /// Does all authorization checks (holding period, grace period, R52 freeze).
+    /// Does NOT transfer tokens -- caller uses debit_escrow for the actual withdrawal.
+    /// Resets withdrawal config after authorization.
+    public(friend) fun authorize_claim_all(
+        beneficiary_addr: address,
+        nft_id: u64,
+    ): (address, u64) acquires Escrow, WithdrawalConfig {
+        let now = timestamp::now_seconds();
+
+        assert!(
+            nft::get_beneficiary(nft_id) == beneficiary_addr,
+            error::permission_denied(E_NOT_BENEFICIARY)
+        );
+
+        let trustee_addr = get_trustee_addr(nft_id);
+
+        // R52: Grace period freeze
+        {
+            let escrow_ref = borrow_global<Escrow>(trustee_addr);
+            if (pool_config::is_blocked(escrow_ref.nft_id)) {
+                assert!(
+                    pool_config::is_enforcement_active(escrow_ref.nft_id),
+                    error::permission_denied(E_BLOCKED_GRACE_PERIOD)
+                );
+            };
+        };
+
+        let config = borrow_global_mut<WithdrawalConfig>(trustee_addr);
+        let escrow = borrow_global<Escrow>(trustee_addr);
+        let expiry_seconds = config.holding_period_days * SECONDS_PER_DAY;
+
+        // Check holding period expired via either path
+        let expired = false;
+        if (config.holding_period_started) {
+            if (now >= config.holding_period_start_time + expiry_seconds) {
+                expired = true;
+            };
+        };
+        if (!expired) {
+            if (now > escrow.last_activity_at + expiry_seconds) {
+                expired = true;
+            };
+        };
+        assert!(expired, error::permission_denied(E_HOLDING_PERIOD_NOT_EXPIRED));
+
+        // Compute min balance across all known tokens (max burnable triples)
+        let len = vector::length(&escrow.known_tokens);
+        let min_balance: u64 = 0xFFFFFFFFFFFFFFFF;
+        let i = 0;
+        while (i < len) {
+            let token_addr = *vector::borrow(&escrow.known_tokens, i);
+            let bal = if (table::contains(&escrow.balances, token_addr)) {
+                *table::borrow(&escrow.balances, token_addr)
+            } else { 0 };
+            if (bal < min_balance) { min_balance = bal; };
+            i = i + 1;
+        };
+        if (len == 0) { min_balance = 0; };
+
+        // Reset config
+        config.holding_period_started = false;
+        config.holding_period_trigger = TRIGGER_NONE;
+        config.pending_rushed = option::none();
+
+        (trustee_addr, min_balance)
+    }
+
+    /// Authorize a rushed withdrawal and return the max burnable triple amount.
+    /// Does all authorization checks (grace period, R52 freeze, pending state).
+    /// Does NOT transfer tokens -- caller uses debit_escrow.
+    /// Clears pending rushed withdrawal after authorization.
+    public(friend) fun authorize_rushed_withdrawal(
+        beneficiary_addr: address,
+        nft_id: u64,
+    ): (address, u64) acquires Escrow, WithdrawalConfig {
+        assert!(
+            nft::get_beneficiary(nft_id) == beneficiary_addr,
+            error::permission_denied(E_NOT_BENEFICIARY)
+        );
+
+        let trustee_addr = get_trustee_addr(nft_id);
+        let config = borrow_global_mut<WithdrawalConfig>(trustee_addr);
+
+        assert!(
+            option::is_some(&config.pending_rushed),
+            error::not_found(E_NO_PENDING_WITHDRAWAL)
+        );
+
+        let rushed = *option::borrow(&config.pending_rushed);
+        let current_batch = pool_config::get_current_batch_id();
+        assert!(
+            current_batch >= rushed.executable_after_batch,
+            error::permission_denied(E_GRACE_NOT_MET)
+        );
+
+        // R52: Grace period freeze
+        {
+            let escrow_ref = borrow_global<Escrow>(trustee_addr);
+            if (pool_config::is_blocked(escrow_ref.nft_id)) {
+                assert!(
+                    pool_config::is_enforcement_active(escrow_ref.nft_id),
+                    error::permission_denied(E_BLOCKED_GRACE_PERIOD)
+                );
+            };
+        };
+
+        // Compute min balance (equal triples)
+        let escrow = borrow_global<Escrow>(trustee_addr);
+        let len = vector::length(&escrow.known_tokens);
+        let min_balance: u64 = 0xFFFFFFFFFFFFFFFF;
+        let i = 0;
+        while (i < len) {
+            let token_addr = *vector::borrow(&escrow.known_tokens, i);
+            let bal = if (table::contains(&escrow.balances, token_addr)) {
+                *table::borrow(&escrow.balances, token_addr)
+            } else { 0 };
+            if (bal < min_balance) { min_balance = bal; };
+            i = i + 1;
+        };
+        if (len == 0) { min_balance = 0; };
+
+        // Clear pending
+        config.pending_rushed = option::none();
+
+        (trustee_addr, min_balance)
+    }
+
     // ================================================================
     // Friend: transfer_between (settlement path)
     // ================================================================

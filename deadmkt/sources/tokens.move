@@ -1209,58 +1209,25 @@ module deadmkt::tokens {
     // C3: claim_all_as_supra -- beneficiary exit as SUPRA
     // ================================================================
 
-    /// Beneficiary claims all escrowed tokens, burns equal triples, and
-    /// receives SUPRA. This is the DMKT9 replacement for claim_all which
-    /// sent raw tokens to the beneficiary wallet.
-    ///
-    /// Flow: claim_all (tokens to beneficiary wallet) -> burn equal
-    /// triples -> SUPRA from treasury to beneficiary. Any remainder
-    /// from imbalanced balances stays in the beneficiary wallet as dust.
+    /// Beneficiary claims all escrowed tokens as SUPRA.
+    /// Burns max equal triples from escrow, returns SUPRA to beneficiary.
+    /// Any imbalanced remainder stays in escrow (not wallet).
+    /// Tokens never pass through any wallet.
     public entry fun claim_all_as_supra(
         beneficiary: &signer,
         nft_id: u64,
     ) acquires Treasury, GlobalMintState, TokenCaps {
         let beneficiary_addr = signer::address_of(beneficiary);
-        let now = timestamp::now_seconds();
 
-        // Step 1: Verify caller is beneficiary
-        assert!(
-            nft::get_beneficiary(nft_id) == beneficiary_addr,
-            error::permission_denied(E_NOT_REGISTERED)
-        );
-
-        // Step 2: claim_all -- sends all escrowed tokens to beneficiary wallet
-        // This handles holding period checks, grace period, etc.
-        escrow::claim_all(beneficiary, nft_id);
-
-        // Step 3: Read beneficiary's wallet balances and compute burn amount
-        let caps = borrow_global<TokenCaps>(@deadmkt);
-        let emm_bal = primary_fungible_store::balance(
-            beneficiary_addr,
-            object::address_to_object<Metadata>(caps.emm_metadata_addr),
-        );
-        let kay_bal = primary_fungible_store::balance(
-            beneficiary_addr,
-            object::address_to_object<Metadata>(caps.kay_metadata_addr),
-        );
-        let tee_bal = primary_fungible_store::balance(
-            beneficiary_addr,
-            object::address_to_object<Metadata>(caps.tee_metadata_addr),
-        );
-
-        // Burn the minimum across all three (equal triples)
-        let burn_amount = emm_bal;
-        if (kay_bal < burn_amount) { burn_amount = kay_bal; };
-        if (tee_bal < burn_amount) { burn_amount = tee_bal; };
+        // Authorize and get max burnable triple amount
+        // (handles holding period, grace period, R52 checks)
+        let (trustee_addr, burn_amount) =
+            escrow::authorize_claim_all(beneficiary_addr, nft_id);
 
         if (burn_amount > 0) {
-            // Step 4: Burn from beneficiary wallet
-            fa_burn_from(beneficiary, SYMBOL_EMM, burn_amount);
-            fa_burn_from(beneficiary, SYMBOL_KAY, burn_amount);
-            fa_burn_from(beneficiary, SYMBOL_TEE, burn_amount);
+            let supra_return = burn_triples_from_escrow(trustee_addr, burn_amount);
 
-            // Step 5: Return SUPRA from treasury
-            let supra_return = burn_amount * 3 * SUPRA_PER_TOKEN_UNIT;
+            // Return SUPRA to beneficiary
             let treasury = borrow_global<Treasury>(@deadmkt);
             assert!(
                 coin::balance<SupraCoin>(treasury.addr) >= supra_return,
@@ -1270,18 +1237,12 @@ module deadmkt::tokens {
                 account::create_signer_with_capability(&treasury.signer_cap);
             coin::transfer<SupraCoin>(&treasury_signer, beneficiary_addr, supra_return);
 
-            // Step 6: Update circulating supply
-            let gs = borrow_global_mut<GlobalMintState>(@deadmkt);
-            gs.circulating_m = gs.circulating_m - burn_amount;
-            gs.circulating_k = gs.circulating_k - burn_amount;
-            gs.circulating_t = gs.circulating_t - burn_amount;
-
             event::emit(MktBurned {
                 burner_address: beneficiary_addr,
                 recipient_address: beneficiary_addr,
                 amount_each: burn_amount,
                 supra_returned: supra_return,
-                timestamp: now,
+                timestamp: timestamp::now_seconds(),
             });
         };
     }
@@ -1290,56 +1251,25 @@ module deadmkt::tokens {
     // rushed_withdrawal_as_supra -- beneficiary emergency exit as SUPRA
     // ================================================================
 
-    /// Beneficiary executes a rushed withdrawal and receives SUPRA instead
-    /// of raw tokens. Wraps escrow::execute_rushed_withdrawal (which sends
-    /// equal triples to beneficiary wallet) then burns and converts to SUPRA.
-    ///
-    /// Requires a prior request_rushed_withdrawal and grace period expiry.
+    /// Beneficiary rushed withdrawal as SUPRA.
+    /// Burns max equal triples from escrow, returns SUPRA to beneficiary.
+    /// Requires prior request_rushed_withdrawal and grace period expiry.
+    /// Tokens never pass through any wallet.
     public entry fun rushed_withdrawal_as_supra(
         beneficiary: &signer,
         nft_id: u64,
     ) acquires Treasury, GlobalMintState, TokenCaps {
         let beneficiary_addr = signer::address_of(beneficiary);
-        let now = timestamp::now_seconds();
 
-        // Step 1: Verify caller is beneficiary
-        assert!(
-            nft::get_beneficiary(nft_id) == beneficiary_addr,
-            error::permission_denied(E_NOT_REGISTERED)
-        );
-
-        // Step 2: Execute rushed withdrawal -- sends equal triples to beneficiary wallet.
-        // This handles grace period checks, R52 freeze, etc.
-        escrow::execute_rushed_withdrawal(beneficiary, nft_id);
-
-        // Step 3: Read beneficiary's wallet balances and compute burn amount
-        let caps = borrow_global<TokenCaps>(@deadmkt);
-        let emm_bal = primary_fungible_store::balance(
-            beneficiary_addr,
-            object::address_to_object<Metadata>(caps.emm_metadata_addr),
-        );
-        let kay_bal = primary_fungible_store::balance(
-            beneficiary_addr,
-            object::address_to_object<Metadata>(caps.kay_metadata_addr),
-        );
-        let tee_bal = primary_fungible_store::balance(
-            beneficiary_addr,
-            object::address_to_object<Metadata>(caps.tee_metadata_addr),
-        );
-
-        // Burn the minimum across all three (equal triples)
-        let burn_amount = emm_bal;
-        if (kay_bal < burn_amount) { burn_amount = kay_bal; };
-        if (tee_bal < burn_amount) { burn_amount = tee_bal; };
+        // Authorize and get max burnable triple amount
+        // (handles grace period, R52 freeze, pending state checks)
+        let (trustee_addr, burn_amount) =
+            escrow::authorize_rushed_withdrawal(beneficiary_addr, nft_id);
 
         if (burn_amount > 0) {
-            // Step 4: Burn from beneficiary wallet
-            fa_burn_from(beneficiary, SYMBOL_EMM, burn_amount);
-            fa_burn_from(beneficiary, SYMBOL_KAY, burn_amount);
-            fa_burn_from(beneficiary, SYMBOL_TEE, burn_amount);
+            let supra_return = burn_triples_from_escrow(trustee_addr, burn_amount);
 
-            // Step 5: Return SUPRA from treasury
-            let supra_return = burn_amount * 3 * SUPRA_PER_TOKEN_UNIT;
+            // Return SUPRA to beneficiary
             let treasury = borrow_global<Treasury>(@deadmkt);
             assert!(
                 coin::balance<SupraCoin>(treasury.addr) >= supra_return,
@@ -1349,18 +1279,12 @@ module deadmkt::tokens {
                 account::create_signer_with_capability(&treasury.signer_cap);
             coin::transfer<SupraCoin>(&treasury_signer, beneficiary_addr, supra_return);
 
-            // Step 6: Update circulating supply
-            let gs = borrow_global_mut<GlobalMintState>(@deadmkt);
-            gs.circulating_m = gs.circulating_m - burn_amount;
-            gs.circulating_k = gs.circulating_k - burn_amount;
-            gs.circulating_t = gs.circulating_t - burn_amount;
-
             event::emit(MktBurned {
                 burner_address: beneficiary_addr,
                 recipient_address: beneficiary_addr,
                 amount_each: burn_amount,
                 supra_returned: supra_return,
-                timestamp: now,
+                timestamp: timestamp::now_seconds(),
             });
         };
     }
