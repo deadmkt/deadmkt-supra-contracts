@@ -1015,7 +1015,7 @@ module deadmkt::escrow_tests {
         let nft_id = setup_registered_trader(
             framework, deployer, trustee, signer::address_of(beneficiary_acct),
         );
-        let token_addr = get_test_token_addr();
+        let _token_addr = get_test_token_addr();
         // Don't deposit -- rushed request doesn't check balance.
         // This way escrow is empty and the pending_rushed check fires.
         escrow::request_rushed_withdrawal(beneficiary_acct, nft_id);
