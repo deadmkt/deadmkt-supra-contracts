@@ -566,23 +566,40 @@ module deadmkt::tokens {
         m_amount: u64,
         k_amount: u64,
         t_amount: u64,
-    ) acquires GlobalMintState, NftMintState, PendingMintEscrow, MintConfig, VrfPermitCap {
+    ) acquires GlobalMintState, NftMintState, PendingMintEscrow, MintConfig, VrfPermitCap, Treasury, TokenCaps {
         let caller_addr = signer::address_of(caller);
+        let now = timestamp::now_seconds();
 
         assert!(escrow::is_registered(caller_addr),
             error::permission_denied(E_NOT_REGISTERED));
 
+        // If caller has an existing pending mint, auto-claim it if the hold
+        // period has expired. This prevents the "double hold" problem where
+        // a missed claim window forces a full new hold period.
+        // If hold is still active, abort -- you must wait.
         if (exists<NftMintState>(caller_addr)) {
-            let nft_state = borrow_global<NftMintState>(caller_addr);
-            assert!(!option::is_some(&nft_state.pending_mint),
-                error::invalid_state(E_HAS_PENDING_MINT));
+            // Copy pending out in its own scope to release the immutable borrow
+            // before inline_claim takes a mutable borrow.
+            let maybe_pending = {
+                let nft_state = borrow_global<NftMintState>(caller_addr);
+                if (option::is_some(&nft_state.pending_mint)) {
+                    option::some(*option::borrow(&nft_state.pending_mint))
+                } else {
+                    option::none()
+                }
+            };
+            if (option::is_some(&maybe_pending)) {
+                let pending = option::extract(&mut maybe_pending);
+                assert!(now >= pending.claimable_at,
+                    error::invalid_state(E_HAS_PENDING_MINT));
+                inline_claim(caller, caller_addr, pending);
+            };
         };
 
         validate_amounts(m_amount, k_amount, t_amount);
 
         let total = m_amount + k_amount + t_amount;
         let supra_cost = total * SUPRA_PER_TOKEN_UNIT;
-        let now = timestamp::now_seconds();
 
         let is_first_mint = !exists<NftMintState>(caller_addr) ||
             !borrow_global<NftMintState>(caller_addr).first_mint_completed;
@@ -996,6 +1013,20 @@ module deadmkt::tokens {
         assert!(now >= pending.claimable_at,
             error::invalid_state(E_HOLD_PERIOD_ACTIVE));
 
+        inline_claim(caller, caller_addr, pending);
+    }
+
+    // ================================================================
+    // inline_claim (internal helper)
+    // ================================================================
+
+    /// Shared claim logic used by both claim_mint and auto-claim in request_mint.
+    /// Transfers SUPRA to treasury, mints tokens to escrow, clears pending state.
+    fun inline_claim(
+        caller: &signer,
+        caller_addr: address,
+        pending: PendingMint,
+    ) acquires PendingMintEscrow, Treasury, GlobalMintState, TokenCaps, NftMintState {
         // Move SUPRA: PendingMintEscrow -> Treasury
         let pending_escrow = borrow_global<PendingMintEscrow>(@deadmkt);
         assert!(
@@ -1044,7 +1075,7 @@ module deadmkt::tokens {
             m_amount: pending.m_amount,
             k_amount: pending.k_amount,
             t_amount: pending.t_amount,
-            timestamp: now,
+            timestamp: timestamp::now_seconds(),
         });
     }
 
