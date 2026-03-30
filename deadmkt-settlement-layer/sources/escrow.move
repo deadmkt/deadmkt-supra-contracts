@@ -901,6 +901,31 @@ module deadmkt::escrow {
         primary_fungible_store::withdraw(&vault_signer, metadata_obj, amount)
     }
 
+    /// Credit a trustee's escrow with a FungibleAsset.
+    /// Called by tokens module for unlock_to_escrow.
+    /// Deposits FA into EscrowVault and increments the balance ledger.
+    public(friend) fun credit_escrow(
+        trustee_addr: address,
+        token_metadata: address,
+        fa: FungibleAsset,
+    ) acquires Escrow, EscrowVault {
+        let now = timestamp::now_seconds();
+        let amount = fungible_asset::amount(&fa);
+
+        assert!(exists<Escrow>(trustee_addr), error::not_found(E_NOT_REGISTERED));
+
+        // Deposit FA into vault
+        let vault = borrow_global<EscrowVault>(@deadmkt);
+        primary_fungible_store::deposit(vault.vault_address, fa);
+
+        // Credit balance
+        let escrow = borrow_global_mut<Escrow>(trustee_addr);
+        ensure_balance_entry(escrow, token_metadata);
+        let balance = table::borrow_mut(&mut escrow.balances, token_metadata);
+        *balance = *balance + amount;
+        escrow.last_activity_at = now;
+    }
+
     // ================================================================
     // Heartbeat -- proves the node is alive and has capital at stake
     //
