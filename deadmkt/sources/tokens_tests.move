@@ -863,31 +863,29 @@ module deadmkt::tokens_tests {
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
 
-        // C1: Tokens are in escrow. Withdraw to wallet for lock_tokens.
-        escrow::withdraw_triples_to_wallet(trustee, nft_id, EVEN_AMOUNT);
+        let emm_meta = tokens::get_metadata_address(0);
 
-        let trustee_addr = signer::address_of(trustee);
-
-        // Lock 100 EMM from wallet for 1 hour
+        // Lock 100 EMM from escrow for 1 hour
         let lock_amount: u64 = 10000000; // 100 tokens
-        let emm_before = tokens::get_token_balance(trustee_addr, 0);
-        tokens::lock_tokens(trustee, 0, lock_amount, 3600);
+        let escrow_before = escrow::get_balance(nft_id, emm_meta);
+        tokens::lock_from_escrow(trustee, 0, lock_amount, 3600);
 
         // Verify lock exists
+        let trustee_addr = signer::address_of(trustee);
         let locks = tokens::get_vault_locks(trustee_addr);
         assert!(vector::length(&locks) == 1, 2501);
 
-        // Verify wallet balance decreased
-        assert!(tokens::get_token_balance(trustee_addr, 0) == emm_before - lock_amount, 2502);
+        // Verify escrow balance decreased
+        assert!(escrow::get_balance(nft_id, emm_meta) == escrow_before - lock_amount, 2502);
 
         // Wait 1 hour
         advance_time(framework, 3601);
 
-        // Unlock
-        tokens::unlock_tokens(trustee, 0);
+        // Unlock back to escrow
+        tokens::unlock_to_escrow(trustee, 0);
 
-        // Tokens returned to wallet
-        assert!(tokens::get_token_balance(trustee_addr, 0) == emm_before, 2503);
+        // Tokens returned to escrow
+        assert!(escrow::get_balance(nft_id, emm_meta) == escrow_before, 2503);
     }
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
@@ -901,10 +899,10 @@ module deadmkt::tokens_tests {
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
 
-        tokens::lock_tokens(trustee, 0, 10000000, 3600);
+        tokens::lock_from_escrow(trustee, 0, 10000000, 3600);
 
         // Try to unlock immediately -- should fail
-        tokens::unlock_tokens(trustee, 0);
+        tokens::unlock_to_escrow(trustee, 0);
     }
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
@@ -919,7 +917,7 @@ module deadmkt::tokens_tests {
         tokens::claim_mint(trustee);
 
         // Lock for 1 second (minimum is 3600)
-        tokens::lock_tokens(trustee, 0, 10000000, 1);
+        tokens::lock_from_escrow(trustee, 0, 10000000, 1);
     }
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
@@ -934,7 +932,7 @@ module deadmkt::tokens_tests {
         tokens::claim_mint(trustee);
 
         // Lock for 31 days (max is 30 days = 2592000)
-        tokens::lock_tokens(trustee, 0, 10000000, 2678400);
+        tokens::lock_from_escrow(trustee, 0, 10000000, 2678400);
     }
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
@@ -949,7 +947,7 @@ module deadmkt::tokens_tests {
         tokens::claim_mint(trustee);
 
         // Symbol 3 doesn't exist
-        tokens::lock_tokens(trustee, 3, 10000000, 3600);
+        tokens::lock_from_escrow(trustee, 3, 10000000, 3600);
     }
 
     // ================================================================
@@ -1262,7 +1260,7 @@ module deadmkt::tokens_tests {
     ) acquires TestMintCap {
         let _nft_id = setup_registered_trader(framework, deployer, trustee,
             signer::address_of(ben), EVEN_SUPRA);
-        tokens::unlock_tokens(trustee, 0);
+        tokens::unlock_to_escrow(trustee, 0);
     }
 
     // ================================================================
@@ -1279,10 +1277,10 @@ module deadmkt::tokens_tests {
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
 
-        tokens::lock_tokens(trustee, 0, 10000000, 3600);
+        tokens::lock_from_escrow(trustee, 0, 10000000, 3600);
 
         advance_time(framework, 3601);
-        tokens::unlock_tokens(trustee, 5); // index 5 doesn't exist
+        tokens::unlock_to_escrow(trustee, 5); // index 5 doesn't exist
     }
 
     // ================================================================
@@ -1299,11 +1297,11 @@ module deadmkt::tokens_tests {
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
 
-        tokens::lock_tokens(trustee, 0, 10000000, 3600);
+        tokens::lock_from_escrow(trustee, 0, 10000000, 3600);
         advance_time(framework, 3601);
 
-        tokens::unlock_tokens(trustee, 0);
-        tokens::unlock_tokens(trustee, 0); // already claimed
+        tokens::unlock_to_escrow(trustee, 0);
+        tokens::unlock_to_escrow(trustee, 0); // already claimed
     }
 
     // ================================================================
@@ -1341,7 +1339,7 @@ module deadmkt::tokens_tests {
             signer::address_of(ben), EVEN_SUPRA);
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
-        tokens::lock_tokens(trustee, 0, 0, 3600);
+        tokens::lock_from_escrow(trustee, 0, 0, 3600);
     }
 
     // ================================================================
@@ -1355,7 +1353,7 @@ module deadmkt::tokens_tests {
     ) acquires TestMintCap {
         setup_full(framework, deployer);
         fund_supra(signer::address_of(trustee), EVEN_SUPRA);
-        tokens::lock_tokens(trustee, 0, 10000000, 3600);
+        tokens::lock_from_escrow(trustee, 0, 10000000, 3600);
     }
 
     // ================================================================
@@ -1512,7 +1510,7 @@ module deadmkt::tokens_tests {
     // ================================================================
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
-    fun test_tk_57_unlock_to_wallet(
+    fun test_tk_57_lock_unlock_escrow_roundtrip(
         framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
     ) acquires TestMintCap {
         let nft_id = setup_registered_trader(framework, deployer, trustee,
@@ -1521,23 +1519,20 @@ module deadmkt::tokens_tests {
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
 
-        // C1: Withdraw to wallet for lock_tokens
-        escrow::withdraw_triples_to_wallet(trustee, nft_id, EVEN_AMOUNT);
-
-        let trustee_addr = signer::address_of(trustee);
-        let emm_before = tokens::get_token_balance(trustee_addr, 0);
+        let emm_meta = tokens::get_metadata_address(0);
+        let escrow_before = escrow::get_balance(nft_id, emm_meta);
 
         let lock_amount: u64 = 10000000;
-        tokens::lock_tokens(trustee, 0, lock_amount, 3600);
+        tokens::lock_from_escrow(trustee, 0, lock_amount, 3600);
 
-        // Wallet decreased
-        assert!(tokens::get_token_balance(trustee_addr, 0) == emm_before - lock_amount, 5701);
+        // Escrow decreased
+        assert!(escrow::get_balance(nft_id, emm_meta) == escrow_before - lock_amount, 5701);
 
         advance_time(framework, 3601);
-        tokens::unlock_tokens(trustee, 0);
+        tokens::unlock_to_escrow(trustee, 0);
 
-        // Wallet restored
-        assert!(tokens::get_token_balance(trustee_addr, 0) == emm_before, 5702);
+        // Escrow restored
+        assert!(escrow::get_balance(nft_id, emm_meta) == escrow_before, 5702);
     }
 
     // ================================================================
@@ -1579,17 +1574,15 @@ module deadmkt::tokens_tests {
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
 
-        // C1: Withdraw to wallet for lock_tokens
-        escrow::withdraw_triples_to_wallet(trustee, nft_id, EVEN_AMOUNT);
-
-        tokens::lock_tokens(trustee, 0, 10000000, 3600);
+        // Lock directly from escrow
+        tokens::lock_from_escrow(trustee, 0, 10000000, 3600);
 
         // Treasury invariant holds during lock
         let (cm, ck, ct) = tokens::get_circulating_supply();
         assert!(tokens::get_treasury_balance() == (cm + ck + ct) * 100, 5901);
 
         advance_time(framework, 3601);
-        tokens::unlock_tokens(trustee, 0);
+        tokens::unlock_to_escrow(trustee, 0);
 
         // Invariant still holds after unlock
         let (cm2, ck2, ct2) = tokens::get_circulating_supply();
