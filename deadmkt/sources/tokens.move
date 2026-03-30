@@ -112,6 +112,7 @@ module deadmkt::tokens {
     const E_NOT_ADMIN: u64 = 28;
     const E_ALREADY_INITIALIZED: u64 = 29;
     const E_VRF_NOT_INITIALIZED: u64 = 30;
+    const E_AMOUNT_BELOW_TRADE_MIN: u64 = 31;
 
     // ================================================================
     // Resources
@@ -488,6 +489,14 @@ module deadmkt::tokens {
             3 * spread <= min_val,
             error::invalid_argument(E_DELTA_RATIO_LIMIT_EXCEEDED)
         );
+
+        // Each token amount must meet the global trade minimum.
+        // Prevents minting dust that can't be traded or burned.
+        let min_trade = pool_config::get_min_trade_quantity();
+        if (min_trade > 0) {
+            assert!(min_val >= min_trade,
+                error::invalid_argument(E_AMOUNT_BELOW_TRADE_MIN));
+        };
     }
 
     fun sort_three(a: u64, b: u64, c: u64): (u64, u64, u64) {
