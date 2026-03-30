@@ -113,6 +113,8 @@ module deadmkt::tokens {
     const E_ALREADY_INITIALIZED: u64 = 29;
     const E_VRF_NOT_INITIALIZED: u64 = 30;
     const E_AMOUNT_BELOW_TRADE_MIN: u64 = 31;
+    const E_DUST_TOO_LARGE: u64 = 32;
+    const E_SELF_DONATE: u64 = 33;
 
     // ================================================================
     // Resources
@@ -316,6 +318,15 @@ module deadmkt::tokens {
     struct TokenUnlocked has drop, store {
         trustee_address: address,
         symbol: u8,
+        amount: u64,
+        timestamp: u64,
+    }
+
+    #[event]
+    struct DustDonated has drop, store {
+        from_address: address,
+        to_nft_id: u64,
+        token_metadata: address,
         amount: u64,
         timestamp: u64,
     }
@@ -1393,6 +1404,56 @@ module deadmkt::tokens {
             trustee_address: caller_addr,
             symbol, amount,
             timestamp: now,
+        });
+    }
+
+    // ================================================================
+    // donate_dust -- gift sub-minimum tokens to another NFT's escrow
+    // ================================================================
+
+    /// Donate a sub-minimum token amount from caller's escrow to another
+    /// NFT's escrow. Amount must be < min_trade_quantity (can only move
+    /// untradeable dust). A hat tip to good counterparties.
+    public entry fun donate_dust(
+        caller: &signer,
+        recipient_nft_id: u64,
+        symbol: u8,
+        amount: u64,
+    ) acquires TokenCaps {
+        let caller_addr = signer::address_of(caller);
+
+        assert!(escrow::is_registered(caller_addr),
+            error::permission_denied(E_NOT_REGISTERED));
+        assert!(symbol <= 2, error::invalid_argument(E_INVALID_SYMBOL));
+        assert!(amount > 0, error::invalid_argument(E_ZERO_AMOUNT));
+
+        // Must be below trade minimum (can only donate dust)
+        let min_trade = pool_config::get_min_trade_quantity();
+        assert!(min_trade > 0 && amount < min_trade,
+            error::invalid_argument(E_DUST_TOO_LARGE));
+
+        // Recipient must be registered and alive
+        let recipient_addr = nft::get_trustee_address(recipient_nft_id);
+        assert!(escrow::is_registered(recipient_addr),
+            error::not_found(E_NOT_REGISTERED));
+
+        // Can't donate to yourself
+        assert!(caller_addr != recipient_addr,
+            error::invalid_argument(E_SELF_DONATE));
+
+        // Debit from sender's escrow
+        let meta_addr = get_metadata_address(symbol);
+        let fa = escrow::debit_escrow(caller_addr, meta_addr, amount);
+
+        // Credit to recipient's escrow
+        escrow::credit_escrow(recipient_addr, meta_addr, fa);
+
+        event::emit(DustDonated {
+            from_address: caller_addr,
+            to_nft_id: recipient_nft_id,
+            token_metadata: meta_addr,
+            amount,
+            timestamp: timestamp::now_seconds(),
         });
     }
 

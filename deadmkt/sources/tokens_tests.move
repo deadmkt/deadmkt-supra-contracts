@@ -2024,4 +2024,84 @@ module deadmkt::tokens_tests {
         // Mint 33/33/33 tokens (3300000 each) -- well above minimum
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
     }
+
+    // ================================================================
+    // T-TK-70: donate_dust happy path
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt,
+           trustee1 = @0xBEEF, ben1 = @0xCAFE,
+           trustee2 = @0xFACE, ben2 = @0xDEAD)]
+    fun test_tk_70_donate_dust(
+        framework: &signer, deployer: &signer,
+        trustee1: &signer, ben1: &signer,
+        trustee2: &signer, ben2: &signer,
+    ) acquires TestMintCap {
+        let nft_id1 = setup_registered_trader(framework, deployer, trustee1,
+            signer::address_of(ben1), EVEN_SUPRA);
+        let nft_id2 = setup_second_trader(trustee2,
+            signer::address_of(ben2), EVEN_SUPRA);
+
+        tokens::request_mint(trustee1, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
+        tokens::claim_mint(trustee1);
+
+        tokens::request_mint(trustee2, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
+        tokens::claim_mint(trustee2);
+
+        // Set min_trade to 1000 tokens (100000000 raw)
+        pool_config::update_min_trade_quantity(deployer, 100000000);
+
+        // Donate 50 tokens of EMM (5000000 raw) -- below trade minimum
+        let emm_meta = tokens::get_metadata_address(0);
+        let before_1 = escrow::get_balance(nft_id1, emm_meta);
+        let before_2 = escrow::get_balance(nft_id2, emm_meta);
+
+        tokens::donate_dust(trustee1, nft_id2, 0, 5000000);
+
+        assert!(escrow::get_balance(nft_id1, emm_meta) == before_1 - 5000000, 7001);
+        assert!(escrow::get_balance(nft_id2, emm_meta) == before_2 + 5000000, 7002);
+    }
+
+    // ================================================================
+    // T-TK-71: donate_dust fails if amount >= min_trade_quantity
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
+    #[expected_failure] // E_DUST_TOO_LARGE
+    fun test_tk_71_donate_dust_too_large(
+        framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
+    ) acquires TestMintCap {
+        let _nft_id = setup_registered_trader(framework, deployer, trustee,
+            signer::address_of(ben), EVEN_SUPRA);
+
+        tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
+        tokens::claim_mint(trustee);
+
+        // Set min_trade to 100 tokens
+        pool_config::update_min_trade_quantity(deployer, 10000000);
+
+        // Try to donate 100 tokens (= min, not below) -- should fail
+        tokens::donate_dust(trustee, 999, 0, 10000000);
+    }
+
+    // ================================================================
+    // T-TK-72: donate_dust fails on self-donate
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
+    #[expected_failure] // E_SELF_DONATE
+    fun test_tk_72_donate_dust_self(
+        framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
+    ) acquires TestMintCap {
+        let nft_id = setup_registered_trader(framework, deployer, trustee,
+            signer::address_of(ben), EVEN_SUPRA);
+
+        tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
+        tokens::claim_mint(trustee);
+
+        pool_config::update_min_trade_quantity(deployer, 10000000);
+
+        // Can't donate to yourself
+        tokens::donate_dust(trustee, nft_id, 0, 5000000);
+    }
 }
