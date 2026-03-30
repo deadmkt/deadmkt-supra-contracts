@@ -248,7 +248,7 @@ spec deadmkt::tokens {
     // to LockVault resource account. Tokens are custodied until unlock.
     // ================================================================
 
-    spec lock_tokens {
+    spec lock_from_escrow {
         let caller_addr = signer::address_of(caller);
         let lock_config = global<LockConfig>(@deadmkt);
 
@@ -262,14 +262,13 @@ spec deadmkt::tokens {
     }
 
     // ================================================================
-    // unlock_tokens
+    // unlock_to_escrow
     //
-    // Physically withdraws FA from LockVault resource account and
-    // deposits to caller's primary store (wallet). Always returns
-    // to wallet regardless of registration status.
+    // Withdraws FA from LockVault resource account and deposits
+    // directly back into escrow. Tokens never pass through wallet.
     // ================================================================
 
-    spec unlock_tokens {
+    spec unlock_to_escrow {
         let caller_addr = signer::address_of(caller);
 
         aborts_if !exists<TokenVault>(caller_addr);

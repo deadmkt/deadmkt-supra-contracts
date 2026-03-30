@@ -1568,7 +1568,7 @@ module deadmkt::tokens_tests {
     fun test_tk_59_invariant_after_lock_unlock(
         framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
     ) acquires TestMintCap {
-        let nft_id = setup_registered_trader(framework, deployer, trustee,
+        let _nft_id = setup_registered_trader(framework, deployer, trustee,
             signer::address_of(ben), EVEN_SUPRA);
 
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
