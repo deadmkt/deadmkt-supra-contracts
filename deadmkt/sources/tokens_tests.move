@@ -1938,6 +1938,41 @@ module deadmkt::tokens_tests {
     }
 
     // ================================================================
+    // T-TK-69: burn_to_beneficiary sends SUPRA to beneficiary
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
+    fun test_tk_69_burn_to_beneficiary(
+        framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
+    ) acquires TestMintCap {
+        let nft_id = setup_registered_trader(framework, deployer, trustee,
+            signer::address_of(ben), EVEN_SUPRA);
+
+        tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
+        tokens::claim_mint(trustee);
+
+        let ben_addr = signer::address_of(ben);
+        let ben_supra_before = coin::balance<SupraCoin>(ben_addr);
+
+        // Burn 100 triples from escrow, SUPRA to beneficiary
+        let burn_amount: u64 = 10000000; // 100 tokens each
+        tokens::burn_to_beneficiary(trustee, burn_amount);
+
+        // Beneficiary received SUPRA
+        let supra_return = burn_amount * 3 * 100; // SUPRA_PER_TOKEN_UNIT = 100
+        let ben_supra_after = coin::balance<SupraCoin>(ben_addr);
+        assert!(ben_supra_after == ben_supra_before + supra_return, 6901);
+
+        // Escrow decreased
+        let emm_meta = tokens::get_metadata_address(0);
+        assert!(escrow::get_balance(nft_id, emm_meta) == EVEN_AMOUNT - burn_amount, 6902);
+
+        // Trustee wallet has no tokens (never touched wallet)
+        let trustee_addr = signer::address_of(trustee);
+        assert!(tokens::get_token_balance(trustee_addr, 0) == 0, 6903);
+    }
+
+    // ================================================================
     // T-TK-66: validate_amounts rejects mint below min_trade_quantity
     // ================================================================
 
