@@ -3,17 +3,13 @@ name = "DeadMKT"
 version = "0.1.11"
 authors = ["DeadMKT"]
 
-# Package B: Tokens module (EMM/KAY/TEE, minting, burning, locking, dVRF).
-# Depends on DeadMKT_Settlement (already deployed) for pool_config, escrow, nft.
-# Depends on SupraVrf for dVRF V3.
-# Publish after DeadMKT_Settlement is deployed.
+# Combined package: settlement layer + tokens module.
+# All 5 modules: pool_config, nft, escrow, settlement, tokens.
+# Single publish — no dependency ordering needed.
 
 [addresses]
 deadmkt = "_"
 supra_addr = "0x186ba2ba88f4a14ca51f6ce42702c7ebdf6bfcf738d897cc98b986ded6f1219e"
-
-[dependencies.DeadMKT_Settlement]
-local = "../deadmkt-settlement-layer"
 
 [dependencies.SupraFramework]
 git = "https://github.com/Entropy-Foundation/aptos-core.git"
