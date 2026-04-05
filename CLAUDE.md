@@ -5,38 +5,32 @@ Move smart contracts for the deadmkt protocol on Supra.
 ## Build & Test
 
 ```bash
-supra move tool compile --package-dir deadmkt-settlement-layer
 supra move tool compile --package-dir deadmkt
-supra move tool test --package-dir deadmkt-settlement-layer
 supra move tool test --package-dir deadmkt
 ```
 
 ## Rules
 
 - NEVER add non-ASCII characters to .move files (no unicode, no smart quotes, no em dashes)
-- Local git only (no push to remotes)
-- Settlement layer must be deployed before tokens package (dependency order)
+- Single package deploy (all modules in `deadmkt/`)
 - All error constants use E_ prefix and sequential u64 values
 - All entry functions that modify state require signer as first arg
 - View functions use #[view] attribute
 
 ## Structure
 
-- `deadmkt-settlement-layer/` -- core protocol (deployed first)
+- `deadmkt/` -- all contract modules
   - `nft.move` -- trustee NFT minting, bonding, pubkey registration
   - `escrow.move` -- token escrow, deposits, withdrawals, heartbeat
   - `settlement.move` -- settle_match entry function, market pairs
   - `pool_config.move` -- batch params, epoch, pool management
-- `deadmkt/` -- token system (depends on settlement layer)
   - `tokens.move` -- Trippples token mint/burn/lock, VRF integration
 
 Each module has a matching `.spec.move` (formal specs) and `_tests.move` file.
 
 ## Contract
 
-DMKT11 (latest): `0xbe4d78eccce81356eea0aae067ba75d38fd8749225dd0c4837f11c349fedf009`
-DMKT10 (live on nodes): `0xc4b49db5a93d5cc419b2a2af168b553016e8d509b6aff74d2d5e29f8e7c74e64`
-DMKT8 (original): `0x4a239389433f51450765244d9891c6628b619e41a8aac82cdda4653353fb4a36`
+Testnet: `0xbe4d78eccce81356eea0aae067ba75d38fd8749225dd0c4837f11c349fedf009`
 Chain: Supra Testnet (chain_id: 6)
 VRF: `0x186ba2ba88f4a14ca51f6ce42702c7ebdf6bfcf738d897cc98b986ded6f1219e`
 
@@ -74,6 +68,6 @@ SUPRA_PER_TOKEN_UNIT = 100
 - dVRF overview: https://docs.supra.com/network/oracle/dvrf
 - VRF developer guide: https://docs.supra.com/network/oracle/dvrf/vrf-developer-guide
 
-### Project planning
-- Contract API reference: ~/Projects/planning/reference/CONTRACT_API_REFERENCE.md
-- Post-deploy runbook: ~/Projects/planning/reference/POST_DEPLOY_RUNBOOK.md
+### Project
+- Documentation: https://deadmkt.com/docs/
+- Protocol overview: https://deadmkt.com/docs/protocol/overview
