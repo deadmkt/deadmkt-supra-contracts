@@ -1,0 +1,21 @@
+# Move build artifacts
+build/
+*.mv
+.aptos/
+
+# OS
+.DS_Store
+.DS_Store?
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Env / secrets
+.env
+.env.*
+*.key
+*.pem
