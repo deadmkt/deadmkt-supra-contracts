@@ -105,7 +105,7 @@ module deadmkt::tokens_tests {
         tokens::init_for_test(deployer);
 
         // Configure testnet timing (production defaults are 8-day hold, etc.)
-        // vdrf_enabled = false (tests use simulate_vdrf_callback_for_test)
+        // dvrf_enabled = false (tests use simulate_dvrf_callback_for_test)
         tokens::update_mint_config(deployer, 0, 100, 518400, 10800, false);
     }
 
@@ -341,7 +341,7 @@ module deadmkt::tokens_tests {
         assert!(first_completed == false, 601);  // not completed until claim
         assert!(has_pending == true, 602);
 
-        // GlobalMintState unchanged (first mint skips VDRF)
+        // GlobalMintState unchanged (first mint skips DVRF)
         let (state, _, _, _, _) = tokens::get_mint_state();
         assert!(state == 0, 603);  // still AWAITING_TRIGGER
     }
@@ -387,15 +387,15 @@ module deadmkt::tokens_tests {
         trustee1: &signer, ben1: &signer,
         trustee2: &signer, ben2: &signer,
     ) acquires TestMintCap {
-        // Setup first trader, complete first mint, trigger VDRF
+        // Setup first trader, complete first mint, trigger DVRF
         let _nft1 = setup_registered_trader(framework, deployer, trustee1,
             signer::address_of(ben1), EVEN_SUPRA * 3);
         tokens::request_mint(trustee1, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee1);  // testnet: instant claim (0 hold)
 
-        // Now trigger VDRF and simulate a 7-roll (block)
+        // Now trigger DVRF and simulate a 7-roll (block)
         tokens::request_mint(trustee1, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
-        tokens::simulate_vdrf_callback_for_test(7);
+        tokens::simulate_dvrf_callback_for_test(7);
 
         // System is now BLOCKED
         let (state, _, _, _, _) = tokens::get_mint_state();
@@ -410,11 +410,11 @@ module deadmkt::tokens_tests {
     }
 
     // ================================================================
-    // T-TK-10 to T-TK-12: VDRF trigger path
+    // T-TK-10 to T-TK-12: DVRF trigger path
     // ================================================================
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
-    fun test_tk_10_trigger_vdrf_roll_3(
+    fun test_tk_10_trigger_dvrf_roll_3(
         framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
     ) acquires TestMintCap {
         let _nft_id = setup_registered_trader(framework, deployer, trustee,
@@ -424,15 +424,15 @@ module deadmkt::tokens_tests {
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
 
-        // Second mint triggers VDRF (state was AWAITING_TRIGGER)
+        // Second mint triggers DVRF (state was AWAITING_TRIGGER)
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
 
-        // State should be VDRF_PENDING
+        // State should be DVRF_PENDING
         let (state, _, _, _, _) = tokens::get_mint_state();
-        assert!(state == 1, 1001);  // VDRF_PENDING
+        assert!(state == 1, 1001);  // DVRF_PENDING
 
-        // Simulate VDRF callback with roll = 3
-        tokens::simulate_vdrf_callback_for_test(3);
+        // Simulate DVRF callback with roll = 3
+        tokens::simulate_dvrf_callback_for_test(3);
 
         // State should now be OPEN with 3-day hold
         let (state, period_end, hold_duration, _, _) = tokens::get_mint_state();
@@ -455,7 +455,7 @@ module deadmkt::tokens_tests {
     }
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
-    fun test_tk_11_trigger_vdrf_roll_7_refund(
+    fun test_tk_11_trigger_dvrf_roll_7_refund(
         framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
     ) acquires TestMintCap {
         let _nft_id = setup_registered_trader(framework, deployer, trustee,
@@ -467,12 +467,12 @@ module deadmkt::tokens_tests {
 
         let supra_before = coin::balance<SupraCoin>(signer::address_of(trustee));
 
-        // Trigger VDRF
+        // Trigger DVRF
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         let pending_before = tokens::get_pending_escrow_balance();
 
         // Simulate roll 7 -- refund
-        tokens::simulate_vdrf_callback_for_test(7);
+        tokens::simulate_dvrf_callback_for_test(7);
 
         // State should be BLOCKED
         let (state, _, _, block_end, rotation_idx) = tokens::get_mint_state();
@@ -495,8 +495,8 @@ module deadmkt::tokens_tests {
     #[test(framework = @0x1, deployer = @deadmkt,
            trustee1 = @0xBEEF, ben1 = @0xCAFE,
            trustee2 = @0xDEAD, ben2 = @0xFACE)]
-    #[expected_failure] // E_VDRF_PENDING
-    fun test_tk_12_reject_during_vdrf_pending(
+    #[expected_failure] // E_DVRF_PENDING
+    fun test_tk_12_reject_during_dvrf_pending(
         framework: &signer, deployer: &signer,
         trustee1: &signer, ben1: &signer,
         trustee2: &signer, ben2: &signer,
@@ -508,10 +508,10 @@ module deadmkt::tokens_tests {
         tokens::request_mint(trustee1, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee1);
 
-        // Trustee1 triggers VDRF
+        // Trustee1 triggers DVRF
         tokens::request_mint(trustee1, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
 
-        // Trustee2 (veteran) tries to mint during VDRF_PENDING -- should fail
+        // Trustee2 (veteran) tries to mint during DVRF_PENDING -- should fail
         let _nft2 = setup_second_trader(trustee2, signer::address_of(ben2), EVEN_SUPRA * 2);
         tokens::request_mint(trustee2, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee2);
@@ -537,7 +537,7 @@ module deadmkt::tokens_tests {
         tokens::request_mint(trustee1, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee1);
         tokens::request_mint(trustee1, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
-        tokens::simulate_vdrf_callback_for_test(3);
+        tokens::simulate_dvrf_callback_for_test(3);
 
         // Now OPEN. Trustee2 can mint (veteran after first mint)
         let _nft2 = setup_second_trader(trustee2, signer::address_of(ben2), EVEN_SUPRA * 2);
@@ -567,10 +567,10 @@ module deadmkt::tokens_tests {
 
         let supra_before = coin::balance<SupraCoin>(signer::address_of(trustee));
 
-        // Trigger VDRF (no callback -- simulating VDRF outage)
+        // Trigger DVRF (no callback -- simulating DVRF outage)
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         let (state, _, _, _, _) = tokens::get_mint_state();
-        assert!(state == 1, 1401);  // VDRF_PENDING
+        assert!(state == 1, 1401);  // DVRF_PENDING
 
         // Advance past timeout (100 blocks)
         advance_blocks(framework, 101);
@@ -700,7 +700,7 @@ module deadmkt::tokens_tests {
 
         // Trigger + roll 1
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
-        tokens::simulate_vdrf_callback_for_test(1);
+        tokens::simulate_dvrf_callback_for_test(1);
 
         // Wait for 1-day hold
         advance_time(framework, SECONDS_PER_DAY + 1);
@@ -827,7 +827,7 @@ module deadmkt::tokens_tests {
 
         // Trigger + roll 1 for second mint
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
-        tokens::simulate_vdrf_callback_for_test(1);
+        tokens::simulate_dvrf_callback_for_test(1);
 
         // C2: Burn first batch from escrow BEFORE claiming second batch
         tokens::burn_from_escrow(trustee, EVEN_AMOUNT);
@@ -967,7 +967,7 @@ module deadmkt::tokens_tests {
 
         // Trigger first 7 -- rotation_index 0
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
-        tokens::simulate_vdrf_callback_for_test(7);
+        tokens::simulate_dvrf_callback_for_test(7);
 
         let (_, _, _, block_end_1, idx_1) = tokens::get_mint_state();
         assert!(idx_1 == 1, 3001);
@@ -980,7 +980,7 @@ module deadmkt::tokens_tests {
 
         // Trigger second 7 -- rotation_index 1
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
-        tokens::simulate_vdrf_callback_for_test(7);
+        tokens::simulate_dvrf_callback_for_test(7);
 
         let (_, _, _, block_end_2, idx_2) = tokens::get_mint_state();
         assert!(idx_2 == 2, 3003);
@@ -1040,7 +1040,7 @@ module deadmkt::tokens_tests {
 
         // Trigger 7 -- blocked
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
-        tokens::simulate_vdrf_callback_for_test(7);
+        tokens::simulate_dvrf_callback_for_test(7);
 
         // Try to mint during block -- should fail
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
@@ -1156,11 +1156,11 @@ module deadmkt::tokens_tests {
     }
 
     // ================================================================
-    // T-TK-39: E_IS_VDRF_TRIGGER -- trigger minter tries to mint again
+    // T-TK-39: E_IS_DVRF_TRIGGER -- trigger minter tries to mint again
     // ================================================================
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
-    #[expected_failure] // E_IS_VDRF_TRIGGER
+    #[expected_failure] // E_IS_DVRF_TRIGGER
     fun test_tk_39_trigger_minter_blocked(
         framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
     ) acquires TestMintCap {
@@ -1169,18 +1169,18 @@ module deadmkt::tokens_tests {
 
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
-        // Trigger VDRF
+        // Trigger DVRF
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         // Try to mint again as trigger minter
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
     }
 
     // ================================================================
-    // T-TK-40: E_NOT_VDRF_PENDING -- cancel when not pending
+    // T-TK-40: E_NOT_DVRF_PENDING -- cancel when not pending
     // ================================================================
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
-    #[expected_failure] // E_NOT_VDRF_PENDING
+    #[expected_failure] // E_NOT_DVRF_PENDING
     fun test_tk_40_cancel_not_pending(
         framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
     ) acquires TestMintCap {
@@ -1243,7 +1243,7 @@ module deadmkt::tokens_tests {
 
         // Trigger + roll 6 (6-day hold)
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
-        tokens::simulate_vdrf_callback_for_test(6);
+        tokens::simulate_dvrf_callback_for_test(6);
 
         advance_time(framework, SECONDS_PER_DAY); // only 1 day, need 6
         tokens::claim_mint(trustee);
@@ -1357,7 +1357,7 @@ module deadmkt::tokens_tests {
     }
 
     // ================================================================
-    // T-TK-51: Trigger fields populated during VDRF_PENDING
+    // T-TK-51: Trigger fields populated during DVRF_PENDING
     // ================================================================
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
@@ -1372,7 +1372,7 @@ module deadmkt::tokens_tests {
         tokens::request_mint(trustee, RATIO_M, RATIO_K, RATIO_T);
 
         let (state, _, _, _, _) = tokens::get_mint_state();
-        assert!(state == 1, 5101); // VDRF_PENDING
+        assert!(state == 1, 5101); // DVRF_PENDING
 
         // No PendingMint yet (callback creates it)
         let (_, has_pending) = tokens::get_nft_mint_state(signer::address_of(trustee));
@@ -1396,7 +1396,7 @@ module deadmkt::tokens_tests {
         tokens::claim_mint(trustee);
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
 
-        tokens::simulate_vdrf_callback_for_test(3);
+        tokens::simulate_dvrf_callback_for_test(3);
 
         let (state, _, _, _, _) = tokens::get_mint_state();
         assert!(state == 2, 5201); // OPEN
@@ -1465,17 +1465,17 @@ module deadmkt::tokens_tests {
 
         // Trigger + roll 1 (1-day period)
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
-        tokens::simulate_vdrf_callback_for_test(1);
+        tokens::simulate_dvrf_callback_for_test(1);
 
         // Claim and advance past period
         advance_time(framework, SECONDS_PER_DAY + 1);
         tokens::claim_mint(trustee);
         advance_time(framework, SECONDS_PER_DAY);
 
-        // Next mint should trigger new VDRF
+        // Next mint should trigger new DVRF
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         let (state, _, _, _, _) = tokens::get_mint_state();
-        assert!(state == 1, 5501); // VDRF_PENDING
+        assert!(state == 1, 5501); // DVRF_PENDING
     }
 
     // ================================================================
@@ -1494,15 +1494,15 @@ module deadmkt::tokens_tests {
 
         // Trigger + roll 7 (block)
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
-        tokens::simulate_vdrf_callback_for_test(7);
+        tokens::simulate_dvrf_callback_for_test(7);
 
         // Advance past block (6 days + 3 hours for rotation 0)
         advance_time(framework, 518400 + 10800 + 1);
 
-        // Next mint triggers new VDRF
+        // Next mint triggers new DVRF
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         let (state, _, _, _, _) = tokens::get_mint_state();
-        assert!(state == 1, 5601); // VDRF_PENDING
+        assert!(state == 1, 5601); // DVRF_PENDING
     }
 
     // ================================================================
@@ -1668,9 +1668,9 @@ module deadmkt::tokens_tests {
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
 
-        // Trigger VDRF, roll 5 (5-day hold)
+        // Trigger DVRF, roll 5 (5-day hold)
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
-        tokens::simulate_vdrf_callback_for_test(5);
+        tokens::simulate_dvrf_callback_for_test(5);
 
         // Advance 4 days (not enough -- need 5)
         advance_time(framework, 4 * SECONDS_PER_DAY);
@@ -1693,9 +1693,9 @@ module deadmkt::tokens_tests {
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
 
-        // Trigger VDRF, roll 5 (5-day hold)
+        // Trigger DVRF, roll 5 (5-day hold)
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
-        tokens::simulate_vdrf_callback_for_test(5);
+        tokens::simulate_dvrf_callback_for_test(5);
 
         // Advance exactly 5 days + 1 second
         advance_time(framework, 5 * SECONDS_PER_DAY + 1);
@@ -1719,7 +1719,7 @@ module deadmkt::tokens_tests {
     // request_mint:         T-TK-06, T-TK-07, T-TK-08, T-TK-09,
     //                       T-TK-10, T-TK-12, T-TK-13, T-TK-32,
     //                       T-TK-39, T-TK-51, T-TK-55, T-TK-56
-    // vdrf_callback:        T-TK-10, T-TK-11, T-TK-30, T-TK-52
+    // dvrf_callback:        T-TK-10, T-TK-11, T-TK-30, T-TK-52
     // cancel_pending_mint:  T-TK-14, T-TK-15, T-TK-40, T-TK-41, T-TK-53
     // claim_mint:           T-TK-16, T-TK-17, T-TK-18, T-TK-19,
     //                       T-TK-42, T-TK-43, T-TK-58, T-TK-62, T-TK-63
@@ -1744,13 +1744,13 @@ module deadmkt::tokens_tests {
     //   E_ZERO_AMOUNT                 TK-05c, TK-23, TK-49
     //   E_NOT_REGISTERED              TK-08, TK-50
     //   E_HAS_PENDING_MINT            TK-07
-    //   E_IS_VDRF_TRIGGER             TK-39
-    //   E_VDRF_PENDING                TK-12
+    //   E_IS_DVRF_TRIGGER             TK-39
+    //   E_DVRF_PENDING                TK-12
     //   E_MINTING_BLOCKED             TK-32
     //   E_NO_MINT_STATE               TK-42
     //   E_NO_PENDING_MINT             TK-17
     //   E_HOLD_PERIOD_ACTIVE          TK-43, TK-62
-    //   E_NOT_VDRF_PENDING            TK-40
+    //   E_NOT_DVRF_PENDING            TK-40
     //   E_NOT_TRIGGER_MINTER          TK-41
     //   E_TIMEOUT_NOT_REACHED         TK-15
     //   E_INVALID_SYMBOL              TK-29
@@ -1770,19 +1770,19 @@ module deadmkt::tokens_tests {
     //   E_HAS_ACTIVE_LOCKS (deregister -- tested indirectly via Gap H)
     //
     // Not testable in Move unit tests:
-    //   - VDRF actual callback (mocked via simulate_vdrf_callback_for_test)
+    //   - DVRF actual callback (mocked via simulate_dvrf_callback_for_test)
     //   - Gap C race condition (sequential execution in tests)
     //   - WebSocket actions
     //   - Wizard flow
     // ================================================================
 
     // ================================================================
-    // T-TK-67: cancel_expired_vdrf -- happy path (permissionless)
+    // T-TK-67: cancel_expired_dvrf -- happy path (permissionless)
     // ================================================================
 
     #[test(framework = @0x1, deployer = @deadmkt,
            trustee = @0xBEEF, ben = @0xCAFE, rando = @0xDEAD)]
-    fun test_tk_67_cancel_expired_vdrf_permissionless(
+    fun test_tk_67_cancel_expired_dvrf_permissionless(
         framework: &signer, deployer: &signer,
         trustee: &signer, ben: &signer, rando: &signer,
     ) acquires TestMintCap {
@@ -1796,16 +1796,16 @@ module deadmkt::tokens_tests {
 
         let supra_before = coin::balance<SupraCoin>(signer::address_of(trustee));
 
-        // Trigger VDRF (no callback -- simulating outage)
+        // Trigger DVRF (no callback -- simulating outage)
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         let (state, _, _, _, _) = tokens::get_mint_state();
-        assert!(state == 1, 6701);  // VDRF_PENDING
+        assert!(state == 1, 6701);  // DVRF_PENDING
 
         // Advance past timeout
         advance_blocks(framework, 101);
 
         // Rando (not trustee, not admin) cancels -- permissionless
-        tokens::cancel_expired_vdrf(rando);
+        tokens::cancel_expired_dvrf(rando);
 
         // State reset
         let (state, _, _, _, _) = tokens::get_mint_state();
@@ -1817,13 +1817,13 @@ module deadmkt::tokens_tests {
     }
 
     // ================================================================
-    // T-TK-68: cancel_expired_vdrf -- too early
+    // T-TK-68: cancel_expired_dvrf -- too early
     // ================================================================
 
     #[test(framework = @0x1, deployer = @deadmkt,
            trustee = @0xBEEF, ben = @0xCAFE, rando = @0xDEAD)]
     #[expected_failure] // E_TIMEOUT_NOT_REACHED
-    fun test_tk_68_cancel_expired_vdrf_too_early(
+    fun test_tk_68_cancel_expired_dvrf_too_early(
         framework: &signer, deployer: &signer,
         trustee: &signer, ben: &signer, rando: &signer,
     ) acquires TestMintCap {
@@ -1839,17 +1839,17 @@ module deadmkt::tokens_tests {
         advance_blocks(framework, 50);
 
         // Should fail -- timeout not reached
-        tokens::cancel_expired_vdrf(rando);
+        tokens::cancel_expired_dvrf(rando);
     }
 
     // ================================================================
-    // T-TK-69: cancel_expired_vdrf -- not VDRF_PENDING
+    // T-TK-69: cancel_expired_dvrf -- not DVRF_PENDING
     // ================================================================
 
     #[test(framework = @0x1, deployer = @deadmkt,
            trustee = @0xBEEF, ben = @0xCAFE, rando = @0xDEAD)]
-    #[expected_failure] // E_NOT_VDRF_PENDING
-    fun test_tk_69_cancel_expired_vdrf_not_pending(
+    #[expected_failure] // E_NOT_DVRF_PENDING
+    fun test_tk_69_cancel_expired_dvrf_not_pending(
         framework: &signer, deployer: &signer,
         trustee: &signer, ben: &signer, rando: &signer,
     ) acquires TestMintCap {
@@ -1857,8 +1857,8 @@ module deadmkt::tokens_tests {
             signer::address_of(ben), EVEN_SUPRA * 3);
         account::create_account_for_test(signer::address_of(rando));
 
-        // State is AWAITING_TRIGGER (no VDRF in progress)
-        tokens::cancel_expired_vdrf(rando);
+        // State is AWAITING_TRIGGER (no DVRF in progress)
+        tokens::cancel_expired_dvrf(rando);
     }
 
     // ================================================================
@@ -1896,7 +1896,7 @@ module deadmkt::tokens_tests {
         // First mint (hold=0 in test config, claimable immediately)
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
 
-        // Second request_mint should auto-claim the first, then trigger vDRF
+        // Second request_mint should auto-claim the first, then trigger dVRF
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
 
         // The first mint should have been auto-claimed -- tokens in escrow
@@ -1906,7 +1906,7 @@ module deadmkt::tokens_tests {
         // Treasury holds SUPRA from the auto-claimed first mint
         assert!(tokens::get_treasury_balance() == EVEN_SUPRA, 6403);
 
-        // New vDRF should be pending (state == 1 = VDRF_PENDING)
+        // New dVRF should be pending (state == 1 = DVRF_PENDING)
         let (state, _, _, _, _) = tokens::get_mint_state();
         assert!(state == 1, 6402);
     }
@@ -1927,10 +1927,10 @@ module deadmkt::tokens_tests {
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
 
-        // Second mint: triggers vDRF
+        // Second mint: triggers dVRF
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         // Resolve with roll=1 (1-day hold)
-        tokens::simulate_vdrf_callback_for_test(1);
+        tokens::simulate_dvrf_callback_for_test(1);
 
         // Now has pending with 1-day hold -- NOT expired
         // Third mint should fail with E_HAS_PENDING_MINT
