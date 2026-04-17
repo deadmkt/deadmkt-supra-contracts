@@ -312,6 +312,20 @@ module deadmkt::escrow {
         };
     }
 
+    /// True if the escrow holds any non-zero balance in any tracked token.
+    fun has_any_balance(escrow: &Escrow): bool {
+        let i = 0;
+        let len = vector::length(&escrow.known_tokens);
+        while (i < len) {
+            let token_addr = *vector::borrow(&escrow.known_tokens, i);
+            if (*table::borrow(&escrow.balances, token_addr) > 0) {
+                return true
+            };
+            i = i + 1;
+        };
+        false
+    }
+
     // ================================================================
     // Entry: Registration
     // ================================================================
@@ -1096,19 +1110,7 @@ module deadmkt::escrow {
         let nft_id = escrow.nft_id;
 
         // Must have at least 1 token of any type in escrow
-        let has_balance = false;
-        let i = 0;
-        let len = vector::length(&escrow.known_tokens);
-        while (i < len) {
-            let token_addr = *vector::borrow(&escrow.known_tokens, i);
-            let bal = *table::borrow(&escrow.balances, token_addr);
-            if (bal > 0) {
-                has_balance = true;
-                break
-            };
-            i = i + 1;
-        };
-        assert!(has_balance, error::invalid_state(E_INSUFFICIENT_ESCROW));
+        assert!(has_any_balance(escrow), error::invalid_state(E_INSUFFICIENT_ESCROW));
 
         pool_config::record_heartbeat(nft_id);
     }
@@ -1167,19 +1169,7 @@ module deadmkt::escrow {
         );
 
         // Must still hold at least 1 unit of any escrowed token.
-        let has_balance = false;
-        let i = 0;
-        let len = vector::length(&escrow.known_tokens);
-        while (i < len) {
-            let token_addr = *vector::borrow(&escrow.known_tokens, i);
-            let bal = *table::borrow(&escrow.balances, token_addr);
-            if (bal > 0) {
-                has_balance = true;
-                break
-            };
-            i = i + 1;
-        };
-        assert!(has_balance, error::invalid_state(E_INSUFFICIENT_ESCROW));
+        assert!(has_any_balance(escrow), error::invalid_state(E_INSUFFICIENT_ESCROW));
 
         escrow.last_activity_at = now;
 
