@@ -2,7 +2,7 @@
 ///
 /// Invariants, pre/post conditions, and abort conditions for
 /// Trippples token system: EMM, KAY, TEE minting from SUPRA,
-/// VDRF-controlled minting periods, triple burning for SUPRA
+/// DVRF-controlled minting periods, triple burning for SUPRA
 /// redemption, and private vault locking.
 ///
 /// Reference: TRIPPPLES_SCOPE v1.2, TRIPPPLES_ANALYSIS v1.2
@@ -71,12 +71,12 @@ spec deadmkt::tokens {
             global<LockConfig>(@deadmkt).max_lock_duration_secs >=
                 global<LockConfig>(@deadmkt).min_lock_duration_secs;
 
-        // INVARIANT 9: VDRF_PENDING implies valid trigger address
+        // INVARIANT 9: DVRF_PENDING implies valid trigger address
         invariant [global] exists<GlobalMintState>(@deadmkt) ==>
             (global<GlobalMintState>(@deadmkt).state == 1) ==>
                 global<GlobalMintState>(@deadmkt).pending_trigger_address != @0x0;
 
-        // INVARIANT 10: VDRF_PENDING implies trigger SUPRA > 0
+        // INVARIANT 10: DVRF_PENDING implies trigger SUPRA > 0
         invariant [global] exists<GlobalMintState>(@deadmkt) ==>
             (global<GlobalMintState>(@deadmkt).state == 1) ==>
                 global<GlobalMintState>(@deadmkt).pending_trigger_supra > 0;
@@ -122,10 +122,10 @@ spec deadmkt::tokens {
 
         // MintConfig production defaults
         ensures global<MintConfig>(@deadmkt).first_mint_hold_secs == 691200;
-        ensures global<MintConfig>(@deadmkt).vdrf_timeout_blocks == 100;
+        ensures global<MintConfig>(@deadmkt).dvrf_timeout_blocks == 100;
         ensures global<MintConfig>(@deadmkt).block_base_duration_secs == 518400;
         ensures global<MintConfig>(@deadmkt).rotation_hour_step == 10800;
-        ensures global<MintConfig>(@deadmkt).vdrf_enabled == false;
+        ensures global<MintConfig>(@deadmkt).dvrf_enabled == false;
     }
 
     // ================================================================
@@ -163,12 +163,12 @@ spec deadmkt::tokens {
     // ================================================================
     // process_roll
     //
-    // Processes VDRF roll result (1-7). Uses conditional return
+    // Processes DVRF roll result (1-7). Uses conditional return
     // (not assert) for Gap C race condition safety.
     // ================================================================
 
     spec process_roll {
-        // If state was VDRF_PENDING: transitions to OPEN or BLOCKED
+        // If state was DVRF_PENDING: transitions to OPEN or BLOCKED
         ensures old(global<GlobalMintState>(@deadmkt).state) == 1 ==>
             (global<GlobalMintState>(@deadmkt).state == 2 ||
              global<GlobalMintState>(@deadmkt).state == 3);
@@ -300,26 +300,26 @@ spec deadmkt::tokens {
 
     spec update_mint_config {
         aborts_if signer::address_of(admin) != pool_config::get_admin();
-        aborts_if vdrf_timeout_blocks < 1;
+        aborts_if dvrf_timeout_blocks < 1;
         aborts_if block_base_duration_secs < 1;
         aborts_if rotation_hour_step < 1;
 
         ensures global<MintConfig>(@deadmkt).first_mint_hold_secs == first_mint_hold_secs;
-        ensures global<MintConfig>(@deadmkt).vdrf_timeout_blocks == vdrf_timeout_blocks;
+        ensures global<MintConfig>(@deadmkt).dvrf_timeout_blocks == dvrf_timeout_blocks;
         ensures global<MintConfig>(@deadmkt).block_base_duration_secs == block_base_duration_secs;
         ensures global<MintConfig>(@deadmkt).rotation_hour_step == rotation_hour_step;
-        ensures global<MintConfig>(@deadmkt).vdrf_enabled == vdrf_enabled;
+        ensures global<MintConfig>(@deadmkt).dvrf_enabled == dvrf_enabled;
     }
 
     // ================================================================
-    // vdrf_callback
+    // dvrf_callback
     //
     // Called by Supra VRF system. Verifies callback, extracts roll,
     // delegates to process_roll. Graceful no-op via process_roll
     // if cancel already ran (Gap C).
     // ================================================================
 
-    spec vdrf_callback {
+    spec dvrf_callback {
         // Verified by supra_vrf::verify_callback before processing.
         // Roll extracted as (random_number % 7) + 1.
         // Delegates to process_roll -- see that spec for postconditions.
@@ -329,12 +329,12 @@ spec deadmkt::tokens {
     // admin_trigger_roll
     //
     // Testnet fallback. Admin-only. Hash-based pseudo-random.
-    // Not cryptographically secure -- replace with real VDRF.
+    // Not cryptographically secure -- replace with real DVRF.
     // ================================================================
 
     spec admin_trigger_roll {
         aborts_if signer::address_of(admin) != pool_config::get_admin();
-        aborts_if global<GlobalMintState>(@deadmkt).state != 1; // VDRF_PENDING
+        aborts_if global<GlobalMintState>(@deadmkt).state != 1; // DVRF_PENDING
         // Delegates to process_roll -- see that spec for postconditions.
     }
 
@@ -349,7 +349,7 @@ spec deadmkt::tokens {
         let trustee_addr = nft::get_trustee_address(nft_id);
 
         // Aborts if trustee has unclaimed pending mint
-        // Aborts if trustee is VDRF trigger minter
+        // Aborts if trustee is DVRF trigger minter
         // Aborts if trustee has active locks
         // Also aborts with any escrow::deregister_trader abort conditions
     }
@@ -368,10 +368,10 @@ spec deadmkt::tokens {
 
     spec get_mint_config {
         ensures result_1 == global<MintConfig>(@deadmkt).first_mint_hold_secs;
-        ensures result_2 == global<MintConfig>(@deadmkt).vdrf_timeout_blocks;
+        ensures result_2 == global<MintConfig>(@deadmkt).dvrf_timeout_blocks;
         ensures result_3 == global<MintConfig>(@deadmkt).block_base_duration_secs;
         ensures result_4 == global<MintConfig>(@deadmkt).rotation_hour_step;
-        ensures result_5 == global<MintConfig>(@deadmkt).vdrf_enabled;
+        ensures result_5 == global<MintConfig>(@deadmkt).dvrf_enabled;
     }
 
     spec get_circulating_supply {

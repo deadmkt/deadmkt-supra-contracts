@@ -1,6 +1,6 @@
 /// tokens.move -- Trippples Token System
 ///
-/// EMM, KAY, TEE token minting from SUPRA, VDRF-controlled minting
+/// EMM, KAY, TEE token minting from SUPRA, DVRF-controlled minting
 /// periods, triple burning for SUPRA redemption, private vault locking.
 ///
 /// Tokens are Supra Fungible Assets (FA), created via
@@ -41,7 +41,7 @@ module deadmkt::tokens {
 
     // Global mint state enum
     const STATE_AWAITING_TRIGGER: u8 = 0;
-    const STATE_VDRF_PENDING: u8 = 1;
+    const STATE_DVRF_PENDING: u8 = 1;
     const STATE_OPEN: u8 = 2;
     const STATE_BLOCKED: u8 = 3;
 
@@ -64,7 +64,7 @@ module deadmkt::tokens {
     // Timing defaults (configurable via MintConfig -- see update_mint_config)
     // Production values. Use update_mint_config for testnet tuning.
     const DEFAULT_FIRST_MINT_HOLD_SECS: u64 = 691200;   // 8 days
-    const DEFAULT_VDRF_TIMEOUT_BLOCKS: u64 = 100;
+    const DEFAULT_DVRF_TIMEOUT_BLOCKS: u64 = 100;
     const DEFAULT_BLOCK_BASE_DURATION_SECS: u64 = 518400; // 6 days
     const DEFAULT_ROTATION_HOUR_STEP: u64 = 10800;        // 3 hours
 
@@ -88,13 +88,13 @@ module deadmkt::tokens {
     const E_ZERO_AMOUNT: u64 = 4;
     const E_NOT_REGISTERED: u64 = 5;
     const E_HAS_PENDING_MINT: u64 = 6;
-    const E_IS_VDRF_TRIGGER: u64 = 7;
-    const E_VDRF_PENDING: u64 = 8;
+    const E_IS_DVRF_TRIGGER: u64 = 7;
+    const E_DVRF_PENDING: u64 = 8;
     const E_MINTING_BLOCKED: u64 = 9;
     const E_NO_MINT_STATE: u64 = 10;
     const E_NO_PENDING_MINT: u64 = 11;
     const E_HOLD_PERIOD_ACTIVE: u64 = 12;
-    const E_NOT_VDRF_PENDING: u64 = 13;
+    const E_NOT_DVRF_PENDING: u64 = 13;
     const E_NOT_TRIGGER_MINTER: u64 = 14;
     const E_TIMEOUT_NOT_REACHED: u64 = 15;
     const E_INSUFFICIENT_PENDING_ESCROW: u64 = 16;
@@ -197,10 +197,10 @@ module deadmkt::tokens {
     /// Deployed with production defaults, adjusted for testnet via update_mint_config.
     struct MintConfig has key {
         first_mint_hold_secs: u64,
-        vdrf_timeout_blocks: u64,
+        dvrf_timeout_blocks: u64,
         block_base_duration_secs: u64,
         rotation_hour_step: u64,
-        vdrf_enabled: bool,
+        dvrf_enabled: bool,
     }
 
     /// Individual lock record.
@@ -277,7 +277,7 @@ module deadmkt::tokens {
     struct MintRefunded has drop, store {
         refund_address: address,
         supra_amount: u64,
-        reason: u8, // 0 = roll_7, 1 = vdrf_timeout_by_trigger, 2 = vdrf_expired_permissionless
+        reason: u8, // 0 = roll_7, 1 = dvrf_timeout_by_trigger, 2 = dvrf_expired_permissionless
         timestamp: u64,
     }
 
@@ -446,10 +446,10 @@ module deadmkt::tokens {
         // MintConfig -- production defaults
         move_to(deployer, MintConfig {
             first_mint_hold_secs: DEFAULT_FIRST_MINT_HOLD_SECS,
-            vdrf_timeout_blocks: DEFAULT_VDRF_TIMEOUT_BLOCKS,
+            dvrf_timeout_blocks: DEFAULT_DVRF_TIMEOUT_BLOCKS,
             block_base_duration_secs: DEFAULT_BLOCK_BASE_DURATION_SECS,
             rotation_hour_step: DEFAULT_ROTATION_HOUR_STEP,
-            vdrf_enabled: false,
+            dvrf_enabled: false,
         });
     }
 
@@ -461,7 +461,7 @@ module deadmkt::tokens {
     //   2. Deploy contract
     //   3. init_vrf(admin)
     //   4. deposit::deposit_fund_v2(admin, @deadmkt, amount)
-    //   5. update_mint_config(..., vdrf_enabled: true)
+    //   5. update_mint_config(..., dvrf_enabled: true)
     // ================================================================
 
     public entry fun init_vrf(
@@ -668,9 +668,9 @@ module deadmkt::tokens {
                 is_first_mint: true, timestamp: now,
             });
         } else {
-            assert!(!(gs.state == STATE_VDRF_PENDING &&
+            assert!(!(gs.state == STATE_DVRF_PENDING &&
                 gs.pending_trigger_address == caller_addr),
-                error::invalid_state(E_IS_VDRF_TRIGGER));
+                error::invalid_state(E_IS_DVRF_TRIGGER));
 
             resolve_expired_state(gs);
 
@@ -678,7 +678,7 @@ module deadmkt::tokens {
                 let pending_escrow = borrow_global<PendingMintEscrow>(@deadmkt);
                 coin::transfer<SupraCoin>(caller, pending_escrow.addr, supra_cost);
 
-                gs.state = STATE_VDRF_PENDING;
+                gs.state = STATE_DVRF_PENDING;
                 gs.pending_trigger_address = caller_addr;
                 gs.pending_trigger_supra = supra_cost;
                 gs.pending_trigger_m = m_amount;
@@ -694,22 +694,22 @@ module deadmkt::tokens {
                 });
 
                 // dVRF V3: if enabled, request random number via permit.
-                // If not enabled, state stays VDRF_PENDING for admin_trigger_roll.
+                // If not enabled, state stays DVRF_PENDING for admin_trigger_roll.
                 let mint_config = borrow_global<MintConfig>(@deadmkt);
-                if (mint_config.vdrf_enabled) {
+                if (mint_config.dvrf_enabled) {
                     assert!(exists<VrfPermitCap>(@deadmkt),
                         error::not_found(E_VRF_NOT_INITIALIZED));
                     let permit = &borrow_global<VrfPermitCap>(@deadmkt).permit;
                     supra_vrf::rng_request_v2<DeadMKTVrf>(
                         permit,
-                        string::utf8(b"vdrf_callback"),
+                        string::utf8(b"dvrf_callback"),
                         1,                    // 1 random number
                         gs.rotation_index,    // client seed
                         1,                    // 1 block confirmation
                     );
                 };
-                // If !vdrf_enabled, admin resolves with admin_trigger_roll.
-                // State stays VDRF_PENDING until resolved.
+                // If !dvrf_enabled, admin resolves with admin_trigger_roll.
+                // State stays DVRF_PENDING until resolved.
             } else if (gs.state == STATE_OPEN) {
                 let hold_duration = gs.current_hold_duration;
                 let claimable_at = now + hold_duration;
@@ -728,8 +728,8 @@ module deadmkt::tokens {
                     hold_duration, claimable_at,
                     is_first_mint: false, timestamp: now,
                 });
-            } else if (gs.state == STATE_VDRF_PENDING) {
-                abort error::invalid_state(E_VDRF_PENDING)
+            } else if (gs.state == STATE_DVRF_PENDING) {
+                abort error::invalid_state(E_DVRF_PENDING)
             } else {
                 abort error::invalid_state(E_MINTING_BLOCKED)
             };
@@ -745,7 +745,7 @@ module deadmkt::tokens {
     ) acquires GlobalMintState, NftMintState, PendingMintEscrow, MintConfig {
         let gs = borrow_global_mut<GlobalMintState>(@deadmkt);
 
-        if (gs.state != STATE_VDRF_PENDING) {
+        if (gs.state != STATE_DVRF_PENDING) {
             return
         };
 
@@ -843,7 +843,7 @@ module deadmkt::tokens {
     }
 
     // ================================================================
-    // vdrf_callback
+    // dvrf_callback
     //
     // Entry point for Supra dVRF V3 to call asynchronously.
     // Signature matches Supra's expected callback format exactly.
@@ -853,7 +853,7 @@ module deadmkt::tokens {
     // and from the dVRF network -- prevents fake callbacks.
     // ================================================================
 
-    public entry fun vdrf_callback(
+    public entry fun dvrf_callback(
         nonce: u64,
         message: vector<u8>,
         signature: vector<u8>,
@@ -874,13 +874,13 @@ module deadmkt::tokens {
     // ================================================================
     // admin_trigger_roll
     //
-    // Testnet fallback: admin manually resolves VDRF_PENDING state
-    // with a hash-based pseudo-random roll. Used before VDRF whitelisting.
+    // Testnet fallback: admin manually resolves DVRF_PENDING state
+    // with a hash-based pseudo-random roll. Used before DVRF whitelisting.
     //
     // Roll is derived from: hash(block_height, rotation_index, timestamp)
     // This is NOT cryptographically secure -- testnet only.
     //
-    // After VDRF whitelisting, set vdrf_enabled = true via
+    // After DVRF whitelisting, set dvrf_enabled = true via
     // update_mint_config and this function becomes unnecessary.
     // ================================================================
 
@@ -892,8 +892,8 @@ module deadmkt::tokens {
             error::permission_denied(E_NOT_ADMIN));
 
         let gs = borrow_global<GlobalMintState>(@deadmkt);
-        assert!(gs.state == STATE_VDRF_PENDING,
-            error::invalid_state(E_NOT_VDRF_PENDING));
+        assert!(gs.state == STATE_DVRF_PENDING,
+            error::invalid_state(E_NOT_DVRF_PENDING));
 
         // Hash-based pseudo-random: hash(block_height + rotation_index + timestamp)
         let block_h = block::get_current_block_height();
@@ -923,12 +923,12 @@ module deadmkt::tokens {
         let caller_addr = signer::address_of(caller);
         let gs = borrow_global_mut<GlobalMintState>(@deadmkt);
 
-        assert!(gs.state == STATE_VDRF_PENDING,
-            error::invalid_state(E_NOT_VDRF_PENDING));
+        assert!(gs.state == STATE_DVRF_PENDING,
+            error::invalid_state(E_NOT_DVRF_PENDING));
         assert!(gs.pending_trigger_address == caller_addr,
             error::permission_denied(E_NOT_TRIGGER_MINTER));
         let mint_config = borrow_global<MintConfig>(@deadmkt);
-        assert!(block::get_current_block_height() >= gs.pending_since + mint_config.vdrf_timeout_blocks,
+        assert!(block::get_current_block_height() >= gs.pending_since + mint_config.dvrf_timeout_blocks,
             error::invalid_state(E_TIMEOUT_NOT_REACHED));
 
         let trigger_supra = gs.pending_trigger_supra;
@@ -959,21 +959,21 @@ module deadmkt::tokens {
     }
 
     // ================================================================
-    // cancel_expired_vdrf
+    // cancel_expired_dvrf
     //
     // Permissionless cleanup: anyone can call this to unblock the
-    // minting system when a VDRF callback has not arrived in time.
+    // minting system when a DVRF callback has not arrived in time.
     //
     // Why permissionless:
-    //   When global state is VDRF_PENDING, ALL second+ mints are
+    //   When global state is DVRF_PENDING, ALL second+ mints are
     //   blocked for every user on the network. If the trigger trustee
     //   is offline or out of gas, nobody can cancel and the entire
     //   minting system is frozen. This function lets any participant
     //   (or an automated monitor) clean up the stuck state.
     //
     // Safety:
-    //   - Only callable when state == VDRF_PENDING (no-op otherwise)
-    //   - Only callable after vdrf_timeout_blocks have passed
+    //   - Only callable when state == DVRF_PENDING (no-op otherwise)
+    //   - Only callable after dvrf_timeout_blocks have passed
     //   - SUPRA is refunded to the original trigger trustee, not the caller
     //   - No trust required: the timeout proves the VRF failed
     //
@@ -981,16 +981,16 @@ module deadmkt::tokens {
     // Global state resets to AWAITING_TRIGGER so minting resumes.
     // ================================================================
 
-    public entry fun cancel_expired_vdrf(
+    public entry fun cancel_expired_dvrf(
         _caller: &signer,
     ) acquires GlobalMintState, PendingMintEscrow, MintConfig {
         let gs = borrow_global_mut<GlobalMintState>(@deadmkt);
 
-        assert!(gs.state == STATE_VDRF_PENDING,
-            error::invalid_state(E_NOT_VDRF_PENDING));
+        assert!(gs.state == STATE_DVRF_PENDING,
+            error::invalid_state(E_NOT_DVRF_PENDING));
 
         let mint_config = borrow_global<MintConfig>(@deadmkt);
-        assert!(block::get_current_block_height() >= gs.pending_since + mint_config.vdrf_timeout_blocks,
+        assert!(block::get_current_block_height() >= gs.pending_since + mint_config.dvrf_timeout_blocks,
             error::invalid_state(E_TIMEOUT_NOT_REACHED));
 
         let trigger_addr = gs.pending_trigger_address;
@@ -1489,15 +1489,15 @@ module deadmkt::tokens {
     public entry fun update_mint_config(
         admin: &signer,
         first_mint_hold_secs: u64,
-        vdrf_timeout_blocks: u64,
+        dvrf_timeout_blocks: u64,
         block_base_duration_secs: u64,
         rotation_hour_step: u64,
-        vdrf_enabled: bool,
+        dvrf_enabled: bool,
     ) acquires MintConfig {
         let admin_addr = signer::address_of(admin);
         assert!(admin_addr == pool_config::get_admin(),
             error::permission_denied(E_NOT_ADMIN));
-        assert!(vdrf_timeout_blocks >= 1,
+        assert!(dvrf_timeout_blocks >= 1,
             error::invalid_argument(E_INVALID_LOCK_DURATION));
         assert!(block_base_duration_secs >= 1,
             error::invalid_argument(E_INVALID_LOCK_DURATION));
@@ -1506,10 +1506,10 @@ module deadmkt::tokens {
 
         let config = borrow_global_mut<MintConfig>(@deadmkt);
         config.first_mint_hold_secs = first_mint_hold_secs;
-        config.vdrf_timeout_blocks = vdrf_timeout_blocks;
+        config.dvrf_timeout_blocks = dvrf_timeout_blocks;
         config.block_base_duration_secs = block_base_duration_secs;
         config.rotation_hour_step = rotation_hour_step;
-        config.vdrf_enabled = vdrf_enabled;
+        config.dvrf_enabled = dvrf_enabled;
     }
 
     // ================================================================
@@ -1525,7 +1525,7 @@ module deadmkt::tokens {
     //
     // Guards (Gap H from state analysis):
     //   1. No unclaimed PendingMint
-    //   2. Not the active VDRF trigger minter
+    //   2. Not the active DVRF trigger minter
     //   3. No active (unclaimed) token locks
     // ================================================================
 
@@ -1539,9 +1539,9 @@ module deadmkt::tokens {
         assert!(!has_pending_mint(trustee_addr),
             error::invalid_state(E_HAS_PENDING_MINT));
 
-        // Guard 2: not the VDRF trigger minter
-        assert!(!is_vdrf_trigger(trustee_addr),
-            error::invalid_state(E_IS_VDRF_TRIGGER));
+        // Guard 2: not the DVRF trigger minter
+        assert!(!is_dvrf_trigger(trustee_addr),
+            error::invalid_state(E_IS_DVRF_TRIGGER));
 
         // Guard 3: no active locks in vault
         assert!(!has_active_locks(trustee_addr),
@@ -1577,8 +1577,8 @@ module deadmkt::tokens {
     #[view]
     public fun get_mint_config(): (u64, u64, u64, u64, bool) acquires MintConfig {
         let mc = borrow_global<MintConfig>(@deadmkt);
-        (mc.first_mint_hold_secs, mc.vdrf_timeout_blocks,
-         mc.block_base_duration_secs, mc.rotation_hour_step, mc.vdrf_enabled)
+        (mc.first_mint_hold_secs, mc.dvrf_timeout_blocks,
+         mc.block_base_duration_secs, mc.rotation_hour_step, mc.dvrf_enabled)
     }
 
     #[view]
@@ -1659,10 +1659,10 @@ module deadmkt::tokens {
         option::is_some(&nft_state.pending_mint)
     }
 
-    /// Returns true if the address is the current VDRF trigger minter.
-    public fun is_vdrf_trigger(addr: address): bool acquires GlobalMintState {
+    /// Returns true if the address is the current DVRF trigger minter.
+    public fun is_dvrf_trigger(addr: address): bool acquires GlobalMintState {
         let gs = borrow_global<GlobalMintState>(@deadmkt);
-        gs.state == STATE_VDRF_PENDING && gs.pending_trigger_address == addr
+        gs.state == STATE_DVRF_PENDING && gs.pending_trigger_address == addr
     }
 
     /// Returns true if the address has any unclaimed locks.
@@ -1693,7 +1693,7 @@ module deadmkt::tokens {
     }
 
     #[test_only]
-    public fun simulate_vdrf_callback_for_test(
+    public fun simulate_dvrf_callback_for_test(
         roll: u64,
     ) acquires GlobalMintState, NftMintState, PendingMintEscrow, MintConfig {
         process_roll(roll);
