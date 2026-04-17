@@ -1621,4 +1621,103 @@ module deadmkt::escrow_tests {
 
     // T67-T73: withdraw_triples_to_wallet tests removed in DMKT11.
     // Function removed -- all token paths now use debit_escrow (friend).
+
+    // ================================================================
+    // T31-T35: reactivate()
+    // ================================================================
+
+    // T-T31: reactivate after inactivity -- happy path
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
+    fun test_t31_reactivate_happy(
+        framework: &signer, deployer: &signer,
+        trustee: &signer, beneficiary_acct: &signer,
+    ) acquires TestMintCap, TestFAMintRef {
+        let nft_id = setup_registered_trader(
+            framework, deployer, trustee, signer::address_of(beneficiary_acct),
+        );
+        let token_addr = get_test_token_addr();
+        escrow::deposit(trustee, token_addr, FA_AMOUNT);
+
+        // Go inactive (holding_period_days = 30)
+        advance_time(framework, 30 * SECONDS_PER_DAY + 1);
+        assert!(escrow::is_active(nft_id) == false, 3100);
+
+        // Reactivate within grace
+        escrow::reactivate(trustee);
+        assert!(escrow::is_active(nft_id) == true, 3101);
+    }
+
+    // T-T32: reactivate while still active -- rejected
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
+    #[expected_failure(abort_code = 0x30018, location = deadmkt::escrow)] // E_ALREADY_ACTIVE (24) invalid_state
+    fun test_t32_reactivate_already_active(
+        framework: &signer, deployer: &signer,
+        trustee: &signer, beneficiary_acct: &signer,
+    ) acquires TestMintCap, TestFAMintRef {
+        let _nft_id = setup_registered_trader(
+            framework, deployer, trustee, signer::address_of(beneficiary_acct),
+        );
+        let token_addr = get_test_token_addr();
+        escrow::deposit(trustee, token_addr, FA_AMOUNT);
+
+        // No inactivity advance -- node is still active
+        escrow::reactivate(trustee);
+    }
+
+    // T-T33: reactivate with zero escrow balance -- rejected
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
+    #[expected_failure(abort_code = 0x30016, location = deadmkt::escrow)] // E_INSUFFICIENT_ESCROW (22) invalid_state
+    fun test_t33_reactivate_zero_escrow(
+        framework: &signer, deployer: &signer,
+        trustee: &signer, beneficiary_acct: &signer,
+    ) acquires TestMintCap, TestFAMintRef {
+        let _nft_id = setup_registered_trader(
+            framework, deployer, trustee, signer::address_of(beneficiary_acct),
+        );
+        // Registered but never deposited -- escrow is empty
+
+        // Go inactive
+        advance_time(framework, 30 * SECONDS_PER_DAY + 1);
+
+        escrow::reactivate(trustee);
+    }
+
+    // T-T34: reactivate past grace window -- rejected
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
+    #[expected_failure(abort_code = 0x50013, location = deadmkt::escrow)] // E_GRACE_NOT_MET (19) permission_denied
+    fun test_t34_reactivate_past_grace(
+        framework: &signer, deployer: &signer,
+        trustee: &signer, beneficiary_acct: &signer,
+    ) acquires TestMintCap, TestFAMintRef {
+        let _nft_id = setup_registered_trader(
+            framework, deployer, trustee, signer::address_of(beneficiary_acct),
+        );
+        let token_addr = get_test_token_addr();
+        escrow::deposit(trustee, token_addr, FA_AMOUNT);
+
+        // Past inactivity (30 days) + past 2-day grace + 1 second
+        advance_time(framework, 30 * SECONDS_PER_DAY + 2 * SECONDS_PER_DAY + 1);
+
+        escrow::reactivate(trustee);
+    }
+
+    // T-T35: reactivate after wind-down holding period expired -- rejected
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
+    #[expected_failure(abort_code = 0x30019, location = deadmkt::escrow)] // E_HOLDING_EXPIRED (25) invalid_state
+    fun test_t35_reactivate_holding_expired(
+        framework: &signer, deployer: &signer,
+        trustee: &signer, beneficiary_acct: &signer,
+    ) acquires TestMintCap, TestFAMintRef {
+        let nft_id = setup_registered_trader(
+            framework, deployer, trustee, signer::address_of(beneficiary_acct),
+        );
+        let token_addr = get_test_token_addr();
+        escrow::deposit(trustee, token_addr, FA_AMOUNT);
+
+        // Beneficiary starts wind-down, let it fully expire
+        escrow::start_holding_period(beneficiary_acct, nft_id);
+        advance_time(framework, 30 * SECONDS_PER_DAY + 1);
+
+        escrow::reactivate(trustee);
+    }
 }
