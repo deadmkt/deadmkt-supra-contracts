@@ -3,6 +3,10 @@ build/
 *.mv
 .aptos/
 
+# Supra CLI runtime artifacts (when running supra from repo root)
+supra_history
+supra_node_logs/
+
 # OS
 .DS_Store
 .DS_Store?
