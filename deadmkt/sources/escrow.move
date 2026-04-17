@@ -72,6 +72,8 @@ module deadmkt::escrow {
     const E_NFT_BLOCKED: u64 = 21;              // R50: NFT in BlockedRegistry -- register/deposit rejected
     const E_INSUFFICIENT_ESCROW: u64 = 22;      // heartbeat requires at least 1 token in escrow
     const E_INSUFFICIENT_TRIPLE_BALANCE: u64 = 23; // sweep: not enough of every token
+    const E_ALREADY_ACTIVE: u64 = 24;           // reactivate: node is not inactive
+    const E_HOLDING_EXPIRED: u64 = 25;          // reactivate: wind-down holding period ended -- must withdraw
 
     // ================================================================
     // Constants
@@ -84,6 +86,11 @@ module deadmkt::escrow {
     const TRIGGER_NONE: u8 = 0;
     const TRIGGER_MANUAL: u8 = 1;
     const TRIGGER_INACTIVITY: u8 = 2;
+
+    /// Grace window beyond the inactivity expiry within which a trustee
+    /// can still call reactivate() to restore the node. Past this window,
+    /// the only recovery path is request_mint + claim_mint (dVRF hold).
+    const REACTIVATE_GRACE_SECS: u64 = 2 * 86400; // 2 days
 
     // ================================================================
     // Resources -- module level (stored at @deadmkt)
@@ -152,6 +159,13 @@ module deadmkt::escrow {
         nft_id: u64,
         trustee: address,
         beneficiary: address,
+        timestamp: u64,
+    }
+
+    #[event]
+    struct Reactivated has drop, store {
+        nft_id: u64,
+        trustee: address,
         timestamp: u64,
     }
 
@@ -1097,6 +1111,83 @@ module deadmkt::escrow {
         assert!(has_balance, error::invalid_state(E_INSUFFICIENT_ESCROW));
 
         pool_config::record_heartbeat(nft_id);
+    }
+
+    /// Reactivate an inactive node that still holds escrow balance.
+    ///
+    /// When a node stops sending activity, check_active() flips to false
+    /// after holding_period_days of silence and settlements reject with
+    /// E_NOT_ACTIVE. heartbeat() does NOT update last_activity_at (only
+    /// pool_config::record_heartbeat), so the only recovery without this
+    /// function is request_mint + claim_mint -- which pays a dVRF hold
+    /// period before trading resumes.
+    ///
+    /// reactivate() is the cheap recovery path. Constraints:
+    ///   - Must be currently inactive (E_ALREADY_ACTIVE if still active)
+    ///   - Must hold escrow balance (E_INSUFFICIENT_ESCROW if empty)
+    ///   - Must be within REACTIVATE_GRACE_SECS of inactivity expiry
+    ///     (E_GRACE_NOT_MET if past grace -- freeloader protection)
+    ///   - Wind-down holding period must not have started + expired
+    ///     (E_HOLDING_EXPIRED -- node is withdrawing, not recovering)
+    public entry fun reactivate(
+        trustee: &signer,
+    ) acquires Escrow, WithdrawalConfig {
+        let trustee_addr = signer::address_of(trustee);
+
+        assert!(
+            exists<WithdrawalConfig>(trustee_addr),
+            error::not_found(E_NOT_REGISTERED)
+        );
+
+        assert!(
+            !check_active(trustee_addr),
+            error::invalid_state(E_ALREADY_ACTIVE)
+        );
+
+        let config = borrow_global<WithdrawalConfig>(trustee_addr);
+        let now = timestamp::now_seconds();
+        let expiry_seconds = config.holding_period_days * SECONDS_PER_DAY;
+
+        // Wind-down path: once holding_period_started + expired, the node
+        // is exiting. Reactivate does not apply -- withdraw instead.
+        if (config.holding_period_started) {
+            assert!(
+                now < config.holding_period_start_time + expiry_seconds,
+                error::invalid_state(E_HOLDING_EXPIRED)
+            );
+        };
+
+        let escrow = borrow_global_mut<Escrow>(trustee_addr);
+        let nft_id = escrow.nft_id;
+
+        // Must be within grace window past inactivity expiry.
+        assert!(
+            now <= escrow.last_activity_at + expiry_seconds + REACTIVATE_GRACE_SECS,
+            error::permission_denied(E_GRACE_NOT_MET)
+        );
+
+        // Must still hold at least 1 unit of any escrowed token.
+        let has_balance = false;
+        let i = 0;
+        let len = vector::length(&escrow.known_tokens);
+        while (i < len) {
+            let token_addr = *vector::borrow(&escrow.known_tokens, i);
+            let bal = *table::borrow(&escrow.balances, token_addr);
+            if (bal > 0) {
+                has_balance = true;
+                break
+            };
+            i = i + 1;
+        };
+        assert!(has_balance, error::invalid_state(E_INSUFFICIENT_ESCROW));
+
+        escrow.last_activity_at = now;
+
+        event::emit(Reactivated {
+            nft_id,
+            trustee: trustee_addr,
+            timestamp: now,
+        });
     }
 
     // withdraw_triples_to_wallet: Removed in DMKT11.
