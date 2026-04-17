@@ -268,6 +268,15 @@ module deadmkt::escrow {
         nft::get_trustee_address(nft_id)
     }
 
+    /// True if the trustee started winding down AND the holding period has expired.
+    /// When true, the node is exiting -- recovery via reactivate does not apply;
+    /// only claim_all / rushed_withdrawal make sense from here.
+    fun is_holding_period_expired(config: &WithdrawalConfig, now: u64): bool {
+        config.holding_period_started &&
+            now >= config.holding_period_start_time
+                 + config.holding_period_days * SECONDS_PER_DAY
+    }
+
     /// Check if an escrow is active (not expired by holding period or inactivity).
     fun check_active(trustee_addr: address): bool acquires Escrow, WithdrawalConfig {
         if (!exists<Escrow>(trustee_addr) || !exists<WithdrawalConfig>(trustee_addr)) {
@@ -277,16 +286,14 @@ module deadmkt::escrow {
         let config = borrow_global<WithdrawalConfig>(trustee_addr);
         let escrow = borrow_global<Escrow>(trustee_addr);
         let now = timestamp::now_seconds();
-        let expiry_seconds = config.holding_period_days * SECONDS_PER_DAY;
 
-        // Check 1: Manual holding period started AND expired -> inactive (non-recoverable)
-        if (config.holding_period_started) {
-            if (now >= config.holding_period_start_time + expiry_seconds) {
-                return false
-            };
+        // Non-recoverable: wind-down holding period started and elapsed.
+        if (is_holding_period_expired(config, now)) {
+            return false
         };
 
-        // Check 2: Inactivity -> inactive (recoverable by any trustee action)
+        // Recoverable: pure inactivity past holding_period_days of silence.
+        let expiry_seconds = config.holding_period_days * SECONDS_PER_DAY;
         if (now > escrow.last_activity_at + expiry_seconds) {
             return false
         };
@@ -1148,17 +1155,14 @@ module deadmkt::escrow {
 
         let config = borrow_global<WithdrawalConfig>(trustee_addr);
         let now = timestamp::now_seconds();
+
+        // Wind-down path: reactivate does not apply to exiting nodes.
+        assert!(
+            !is_holding_period_expired(config, now),
+            error::invalid_state(E_HOLDING_EXPIRED)
+        );
+
         let expiry_seconds = config.holding_period_days * SECONDS_PER_DAY;
-
-        // Wind-down path: once holding_period_started + expired, the node
-        // is exiting. Reactivate does not apply -- withdraw instead.
-        if (config.holding_period_started) {
-            assert!(
-                now < config.holding_period_start_time + expiry_seconds,
-                error::invalid_state(E_HOLDING_EXPIRED)
-            );
-        };
-
         let escrow = borrow_global_mut<Escrow>(trustee_addr);
         let nft_id = escrow.nft_id;
 
