@@ -30,7 +30,7 @@ Each module has a matching `.spec.move` (formal specs) and `_tests.move` file.
 
 ## Contract
 
-Testnet: `0xbe4d78eccce81356eea0aae067ba75d38fd8749225dd0c4837f11c349fedf009`
+Testnet: `0x9b8fd778b08131297d22b577c1f4e2f6ed85d04479cd73e0eb14bbf41fc6731c`
 Chain: Supra Testnet (chain_id: 6)
 VRF: `0x186ba2ba88f4a14ca51f6ce42702c7ebdf6bfcf738d897cc98b986ded6f1219e`
 
