@@ -331,6 +331,17 @@ module deadmkt::tokens {
         timestamp: u64,
     }
 
+    #[event]
+    struct MintConfigUpdated has drop, store {
+        updated_by: address,
+        first_mint_hold_secs: u64,
+        dvrf_timeout_blocks: u64,
+        block_base_duration_secs: u64,
+        rotation_hour_step: u64,
+        dvrf_enabled: bool,
+        timestamp: u64,
+    }
+
     // ================================================================
     // init_module
     // ================================================================
@@ -1510,6 +1521,16 @@ module deadmkt::tokens {
         config.block_base_duration_secs = block_base_duration_secs;
         config.rotation_hour_step = rotation_hour_step;
         config.dvrf_enabled = dvrf_enabled;
+
+        event::emit(MintConfigUpdated {
+            updated_by: admin_addr,
+            first_mint_hold_secs,
+            dvrf_timeout_blocks,
+            block_base_duration_secs,
+            rotation_hour_step,
+            dvrf_enabled,
+            timestamp: timestamp::now_seconds(),
+        });
     }
 
     // ================================================================

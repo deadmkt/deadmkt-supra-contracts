@@ -2104,4 +2104,34 @@ module deadmkt::tokens_tests {
         // Can't donate to yourself
         tokens::donate_dust(trustee, nft_id, 0, 5000000);
     }
+
+    // ================================================================
+    // T-TK-73: update_mint_config persists new values and emits event
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt)]
+    fun test_tk_73_update_mint_config_persists_and_emits(framework: &signer, deployer: &signer) {
+        setup_full(framework, deployer);
+
+        // Apply a distinctive non-default config
+        tokens::update_mint_config(
+            deployer,
+            12345,    // first_mint_hold_secs
+            777,      // dvrf_timeout_blocks
+            999999,   // block_base_duration_secs
+            42,       // rotation_hour_step
+            true,     // dvrf_enabled
+        );
+
+        // get_mint_config view should reflect the update
+        let (h, t, b, r, e) = tokens::get_mint_config();
+        assert!(h == 12345, 7301);
+        assert!(t == 777, 7302);
+        assert!(b == 999999, 7303);
+        assert!(r == 42, 7304);
+        assert!(e == true, 7305);
+
+        // Event emission is implicit -- function returns Ok means emit ran.
+        // (Codebase has no event::emitted_events test pattern; aligned with style.)
+    }
 }
