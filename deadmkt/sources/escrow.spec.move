@@ -155,28 +155,10 @@ spec deadmkt::escrow {
         ensures option::is_some(global<WithdrawalConfig>(trustee_addr).pending_rushed);
     }
 
-    // ================================================================
-    // execute_rushed_withdrawal
-    //
-    // Beneficiary executes after grace period.
-    // actual_amount = min(requested, available).
-    // last_activity_at NOT updated (beneficiary action).
-    // pending_rushed cleared.
-    // ================================================================
-
-    spec execute_rushed_withdrawal(beneficiary: &signer, nft_id: u64) {
-        let beneficiary_addr = signer::address_of(beneficiary);
-        let trustee_addr = nft::get_trustee_address(nft_id);
-
-        aborts_if nft::get_beneficiary(nft_id) != beneficiary_addr
-            with std::error::permission_denied(E_NOT_BENEFICIARY);
-        aborts_if !exists<WithdrawalConfig>(trustee_addr);
-        aborts_if option::is_none(global<WithdrawalConfig>(trustee_addr).pending_rushed)
-            with std::error::not_found(E_NO_PENDING_WITHDRAWAL);
-
-        // pending_rushed cleared after execution
-        ensures option::is_none(global<WithdrawalConfig>(trustee_addr).pending_rushed);
-    }
+    // C-NO-PT-WD (2026-05-19): execute_rushed_withdrawal spec removed
+    // alongside the function. The SUPRA-only exit (tokens::
+    // rushed_withdrawal_as_supra) consumes the same pending_rushed state
+    // via the authorize_rushed_withdrawal friend.
 
     // ================================================================
     // cancel_rushed_withdrawal
@@ -241,32 +223,10 @@ spec deadmkt::escrow {
         ensures global<WithdrawalConfig>(trustee_addr).holding_period_trigger == 0; // TRIGGER_NONE
     }
 
-    // ================================================================
-    // claim_all
-    //
-    // Transfers ALL tokens from escrow to beneficiary in one tx.
-    // Requires either: (a) manual holding period expired, or
-    // (b) inactivity exceeded holding_period_days.
-    //
-    // Iterates known_tokens vector. Config resets ONCE after all
-    // transfers (not per-token -- MONEY_PATH_AUDIT 5B fix).
-    // last_activity_at NOT updated (beneficiary action).
-    // ================================================================
-
-    spec claim_all(beneficiary: &signer, nft_id: u64) {
-        let beneficiary_addr = signer::address_of(beneficiary);
-        let trustee_addr = nft::get_trustee_address(nft_id);
-
-        aborts_if nft::get_beneficiary(nft_id) != beneficiary_addr
-            with std::error::permission_denied(E_NOT_BENEFICIARY);
-        aborts_if !exists<Escrow>(trustee_addr);
-        aborts_if !exists<WithdrawalConfig>(trustee_addr);
-
-        // Config reset after all transfers
-        ensures global<WithdrawalConfig>(trustee_addr).holding_period_started == false;
-        ensures global<WithdrawalConfig>(trustee_addr).holding_period_trigger == 0; // TRIGGER_NONE
-        ensures option::is_none(global<WithdrawalConfig>(trustee_addr).pending_rushed);
-    }
+    // C-NO-PT-WD (2026-05-19): claim_all spec removed alongside the
+    // function. SUPRA-only end-of-life exits go through
+    // tokens::claim_all_as_supra, which consumes the same holding-period
+    // state via the authorize_claim_all friend.
 
     // ================================================================
     // transfer_between (friend -- settlement path)

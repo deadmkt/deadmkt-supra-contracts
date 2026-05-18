@@ -290,6 +290,15 @@ module deadmkt::tokens {
         timestamp: u64,
     }
 
+    // C-NO-PT-WD (2026-05-19): four-way burn reason tag. Lets consumers
+    // (indexer, dashboard, AI trader) distinguish gas top-ups from
+    // profit takeouts from exits without address-comparison heuristics.
+    // Document the mapping wherever this event is consumed.
+    const BURN_REASON_FROM_ESCROW: u8 = 0;      // gas top-up; SUPRA returns to escrow
+    const BURN_REASON_TO_BENEFICIARY: u8 = 1;   // profit takeout; SUPRA to beneficiary wallet
+    const BURN_REASON_RUSHED_WITHDRAWAL: u8 = 2; // emergency exit; SUPRA to beneficiary wallet
+    const BURN_REASON_CLAIM_ALL: u8 = 3;        // end-of-life exit; SUPRA to beneficiary wallet
+
     #[event]
     struct MktBurned has drop, store {
         burner_address: address,
@@ -297,6 +306,9 @@ module deadmkt::tokens {
         amount_each: u64,
         supra_returned: u64,
         timestamp: u64,
+        /// C-NO-PT-WD: 0=burn_from_escrow, 1=burn_to_beneficiary,
+        /// 2=rushed_withdrawal, 3=claim_all. See BURN_REASON_* consts.
+        reason: u8,
     }
 
     #[event]
@@ -1158,6 +1170,7 @@ module deadmkt::tokens {
             amount_each: burn_amount,
             supra_returned: supra_return,
             timestamp: timestamp::now_seconds(),
+            reason: BURN_REASON_FROM_ESCROW,
         });
     }
 
@@ -1193,6 +1206,7 @@ module deadmkt::tokens {
             amount_each: burn_amount,
             supra_returned: supra_return,
             timestamp: timestamp::now_seconds(),
+            reason: BURN_REASON_TO_BENEFICIARY,
         });
     }
 
@@ -1265,6 +1279,7 @@ module deadmkt::tokens {
                 amount_each: burn_amount,
                 supra_returned: supra_return,
                 timestamp: timestamp::now_seconds(),
+                reason: BURN_REASON_CLAIM_ALL,
             });
         };
     }
@@ -1307,6 +1322,7 @@ module deadmkt::tokens {
                 amount_each: burn_amount,
                 supra_returned: supra_return,
                 timestamp: timestamp::now_seconds(),
+                reason: BURN_REASON_RUSHED_WITHDRAWAL,
             });
         };
     }

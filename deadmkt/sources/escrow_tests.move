@@ -452,61 +452,11 @@ module deadmkt::escrow_tests {
         assert!(escrow::has_pending_rushed(nft_id) == false, 1201);
     }
 
-    // ================================================================
-    // T13: Execute rushed withdrawal after grace
-    // ================================================================
-
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    fun test_t13_execute_rushed_withdrawal(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap, TestFAMintRef {
-        let beneficiary_addr = signer::address_of(beneficiary_acct);
-        let nft_id = setup_registered_trader(
-            framework, deployer, trustee, beneficiary_addr,
-        );
-        let token_addr = get_test_token_addr();
-        escrow::deposit(trustee, token_addr, FA_AMOUNT);
-
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id);
-
-        // Advance past grace period (30 batches * 20 blocks/batch + fencepost)
-        advance_blocks(framework, 601);
-
-        escrow::execute_rushed_withdrawal(beneficiary_acct, nft_id);
-
-        // Escrow balance zeroed
-        assert!(escrow::get_balance(nft_id, token_addr) == 0, 1300);
-
-        // Beneficiary received FA tokens
-        let metadata_obj = object::address_to_object<fungible_asset::Metadata>(token_addr);
-        let ben_balance = primary_fungible_store::balance(beneficiary_addr, metadata_obj);
-        assert!(ben_balance == FA_AMOUNT, 1301);
-
-        // Pending cleared
-        assert!(escrow::has_pending_rushed(nft_id) == false, 1302);
-    }
-
-    // ================================================================
-    // T14: Execute rushed -- grace not met
-    // ================================================================
-
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    #[expected_failure(abort_code = 327699, location = deadmkt::escrow)]
-    fun test_t14_rushed_grace_not_met(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap, TestFAMintRef {
-        let nft_id = setup_registered_trader(
-            framework, deployer, trustee, signer::address_of(beneficiary_acct),
-        );
-        let token_addr = get_test_token_addr();
-        escrow::deposit(trustee, token_addr, FA_AMOUNT);
-
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id);
-        // Don't advance blocks
-        escrow::execute_rushed_withdrawal(beneficiary_acct, nft_id); // E_GRACE_NOT_MET
-    }
+    // C-NO-PT-WD (2026-05-19): T13 + T14 tests deleted alongside the
+    // per-token escrow::execute_rushed_withdrawal function. The
+    // equivalent SUPRA-only-path coverage lives in tokens_tests.move
+    // (test_tk_rushed_supra_*), which exercises the same gates via
+    // tokens::rushed_withdrawal_as_supra.
 
     // ================================================================
     // T15: Rushed -- not enabled
@@ -613,82 +563,10 @@ module deadmkt::escrow_tests {
         assert!(trigger == 0, 1901); // TRIGGER_NONE = 0
     }
 
-    // ================================================================
-    // T20: Claim all after holding period expires
-    // ================================================================
-
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    fun test_t20_claim_all_after_holding(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap, TestFAMintRef {
-        let beneficiary_addr = signer::address_of(beneficiary_acct);
-        let nft_id = setup_registered_trader(
-            framework, deployer, trustee, beneficiary_addr,
-        );
-        let token_addr = get_test_token_addr();
-        escrow::deposit(trustee, token_addr, FA_AMOUNT);
-
-        // Start holding period
-        escrow::start_holding_period(beneficiary_acct, nft_id);
-
-        // Advance past holding period (30 days)
-        advance_time(framework, 30 * SECONDS_PER_DAY + 1);
-
-        escrow::claim_all(beneficiary_acct, nft_id);
-
-        // Escrow empty
-        assert!(escrow::get_balance(nft_id, token_addr) == 0, 2000);
-
-        // Beneficiary received
-        let metadata_obj = object::address_to_object<fungible_asset::Metadata>(token_addr);
-        let ben_balance = primary_fungible_store::balance(beneficiary_addr, metadata_obj);
-        assert!(ben_balance == FA_AMOUNT, 2001);
-    }
-
-    // ================================================================
-    // T21: Claim all via inactivity
-    // ================================================================
-
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    fun test_t21_claim_all_via_inactivity(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap, TestFAMintRef {
-        let beneficiary_addr = signer::address_of(beneficiary_acct);
-        let nft_id = setup_registered_trader(
-            framework, deployer, trustee, beneficiary_addr,
-        );
-        let token_addr = get_test_token_addr();
-        escrow::deposit(trustee, token_addr, FA_AMOUNT);
-
-        // NO holding period started -- just go inactive
-        advance_time(framework, 30 * SECONDS_PER_DAY + 1);
-
-        escrow::claim_all(beneficiary_acct, nft_id);
-
-        assert!(escrow::get_balance(nft_id, token_addr) == 0, 2100);
-    }
-
-    // ================================================================
-    // T22: Claim all -- holding period not expired yet
-    // ================================================================
-
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    #[expected_failure(abort_code = 327697, location = deadmkt::escrow)]
-    fun test_t22_claim_all_not_expired(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap, TestFAMintRef {
-        let nft_id = setup_registered_trader(
-            framework, deployer, trustee, signer::address_of(beneficiary_acct),
-        );
-        let token_addr = get_test_token_addr();
-        escrow::deposit(trustee, token_addr, FA_AMOUNT);
-
-        // Active trader, no holding period -- claim should fail
-        escrow::claim_all(beneficiary_acct, nft_id); // E_HOLDING_PERIOD_NOT_EXPIRED
-    }
+    // C-NO-PT-WD (2026-05-19): T20 + T21 + T22 deleted alongside the
+    // per-token escrow::claim_all function. Equivalent SUPRA-only-path
+    // coverage lives in tokens_tests.move (test_tk_claim_all_supra_*),
+    // which exercises the same gates via tokens::claim_all_as_supra.
 
     // ================================================================
     // T23: Deregister trader -- happy path (empty balances)
@@ -870,22 +748,8 @@ module deadmkt::escrow_tests {
         escrow::request_rushed_withdrawal(rando, nft_id); // E_NOT_BENEFICIARY
     }
 
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE, rando = @0xBAD)]
-    #[expected_failure(abort_code = 327685, location = deadmkt::escrow)]
-    fun test_execute_rushed_not_beneficiary(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer, rando: &signer,
-    ) acquires TestMintCap, TestFAMintRef {
-        let nft_id = setup_registered_trader(
-            framework, deployer, trustee, signer::address_of(beneficiary_acct),
-        );
-        let token_addr = get_test_token_addr();
-        escrow::deposit(trustee, token_addr, FA_AMOUNT);
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id);
-        advance_blocks(framework, 31);
-        account::create_account_for_test(signer::address_of(rando));
-        escrow::execute_rushed_withdrawal(rando, nft_id); // E_NOT_BENEFICIARY
-    }
+    // C-NO-PT-WD: test_execute_rushed_not_beneficiary deleted. Equivalent
+    // SUPRA-only coverage in tokens_tests.move (test_tk_rushed_supra_not_beneficiary).
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE, rando = @0xBAD)]
     #[expected_failure(abort_code = 327685, location = deadmkt::escrow)]
@@ -930,22 +794,8 @@ module deadmkt::escrow_tests {
         escrow::cancel_holding_period(rando, nft_id); // E_NOT_BENEFICIARY
     }
 
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE, rando = @0xBAD)]
-    #[expected_failure(abort_code = 327685, location = deadmkt::escrow)]
-    fun test_claim_all_not_beneficiary(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer, rando: &signer,
-    ) acquires TestMintCap, TestFAMintRef {
-        let nft_id = setup_registered_trader(
-            framework, deployer, trustee, signer::address_of(beneficiary_acct),
-        );
-        let token_addr = get_test_token_addr();
-        escrow::deposit(trustee, token_addr, FA_AMOUNT);
-        escrow::start_holding_period(beneficiary_acct, nft_id);
-        advance_time(framework, 30 * SECONDS_PER_DAY + 1);
-        account::create_account_for_test(signer::address_of(rando));
-        escrow::claim_all(rando, nft_id); // E_NOT_BENEFICIARY
-    }
+    // C-NO-PT-WD: test_claim_all_not_beneficiary deleted. Equivalent
+    // SUPRA-only coverage in tokens_tests.move (test_tk_claim_all_supra_not_beneficiary).
 
     // ================================================================
     // PRIORITY 3: Missing negative tests
@@ -979,18 +829,8 @@ module deadmkt::escrow_tests {
         escrow::cancel_holding_period(beneficiary_acct, nft_id); // E_ALREADY_EXPIRED
     }
 
-    // Execute rushed with no pending
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    #[expected_failure(abort_code = 393230, location = deadmkt::escrow)]
-    fun test_execute_rushed_no_pending(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap, TestFAMintRef {
-        let nft_id = setup_registered_trader(
-            framework, deployer, trustee, signer::address_of(beneficiary_acct),
-        );
-        escrow::execute_rushed_withdrawal(beneficiary_acct, nft_id); // E_NO_PENDING_WITHDRAWAL
-    }
+    // C-NO-PT-WD: test_execute_rushed_no_pending deleted. Equivalent
+    // SUPRA-only coverage in tokens_tests.move (test_tk_rushed_supra_no_pending).
 
     // Cancel rushed with no pending
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
@@ -1045,60 +885,11 @@ module deadmkt::escrow_tests {
     // PRIORITY 3b: Positive verification gaps
     // ================================================================
 
-    // Claim all with multiple token types
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    fun test_claim_all_multi_token(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap, TestFAMintRef {
-        let beneficiary_addr = signer::address_of(beneficiary_acct);
-        let nft_id = setup_registered_trader(
-            framework, deployer, trustee, beneficiary_addr,
-        );
-        let token1_addr = get_test_token_addr();
-
-        // Create second FA token
-        let constructor_ref2 = object::create_named_object(deployer, b"test_weth");
-        primary_fungible_store::create_primary_store_enabled_fungible_asset(
-            &constructor_ref2,
-            option::none(),
-            string::utf8(b"Test WETH"),
-            string::utf8(b"WETH"),
-            8,
-            string::utf8(b""),
-            string::utf8(b""),
-        );
-        let mint_ref2 = fungible_asset::generate_mint_ref(&constructor_ref2);
-        let token2_addr = object::address_from_constructor_ref(&constructor_ref2);
-
-        // Fund trustee with both tokens
-        escrow::deposit(trustee, token1_addr, FA_AMOUNT);
-
-        let fa2 = fungible_asset::mint(&mint_ref2, FA_AMOUNT * 2);
-        primary_fungible_store::deposit(signer::address_of(trustee), fa2);
-        escrow::deposit(trustee, token2_addr, FA_AMOUNT * 2);
-
-        // Verify both deposited
-        assert!(escrow::get_balance(nft_id, token1_addr) == FA_AMOUNT, 4000);
-        assert!(escrow::get_balance(nft_id, token2_addr) == FA_AMOUNT * 2, 4001);
-
-        // Start holding + expire
-        escrow::start_holding_period(beneficiary_acct, nft_id);
-        advance_time(framework, 30 * SECONDS_PER_DAY + 1);
-
-        // Claim all -- both tokens in one tx
-        escrow::claim_all(beneficiary_acct, nft_id);
-
-        // Both balances zeroed
-        assert!(escrow::get_balance(nft_id, token1_addr) == 0, 4002);
-        assert!(escrow::get_balance(nft_id, token2_addr) == 0, 4003);
-
-        // Beneficiary received both
-        let meta1 = object::address_to_object<fungible_asset::Metadata>(token1_addr);
-        let meta2 = object::address_to_object<fungible_asset::Metadata>(token2_addr);
-        assert!(primary_fungible_store::balance(beneficiary_addr, meta1) == FA_AMOUNT, 4004);
-        assert!(primary_fungible_store::balance(beneficiary_addr, meta2) == FA_AMOUNT * 2, 4005);
-    }
+    // C-NO-PT-WD: test_claim_all_multi_token deleted. It explicitly
+    // verified the per-token wallet-transfer semantics that no longer
+    // exist. The SUPRA-only path (claim_all_as_supra) burns equal
+    // triples back to SUPRA -- there is no "multi-token to wallet"
+    // path to test.
 
     // test_rushed_partial_amount: Removed -- used transfer_to_beneficiary (removed in DMKT9)
 
@@ -1174,59 +965,10 @@ module deadmkt::escrow_tests {
 
     // test_r52_transfer_during_grace: Removed -- transfer_to_beneficiary removed in DMKT9
 
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    #[expected_failure(abort_code = 327700, location = deadmkt::escrow)] // E_BLOCKED_GRACE_PERIOD = 20, permission_denied
-    fun test_r52_execute_rushed_during_grace(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap, TestFAMintRef {
-        let beneficiary_addr = signer::address_of(beneficiary_acct);
-        let nft_id = setup_registered_trader(
-            framework, deployer, trustee, beneficiary_addr,
-        );
-        let token_addr = get_test_token_addr();
-
-        // Deposit funds
-        escrow::deposit(trustee, token_addr, FA_AMOUNT);
-
-        // Request rushed withdrawal
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id);
-
-        // Advance past rushed grace period (rushed_grace_batches=30, blocks_per_batch=20)
-        advance_blocks(framework, 601);
-
-        // Block NFT with enforcement far in the future (grace active)
-        pool_config::block_nft_for_test(nft_id, @0xDEAD, 9999);
-
-        // Try execute_rushed during grace -- should abort E_BLOCKED_GRACE_PERIOD
-        escrow::execute_rushed_withdrawal(beneficiary_acct, nft_id);
-    }
-
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    #[expected_failure(abort_code = 327700, location = deadmkt::escrow)] // E_BLOCKED_GRACE_PERIOD = 20, permission_denied
-    fun test_r52_claim_all_during_grace(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap, TestFAMintRef {
-        let beneficiary_addr = signer::address_of(beneficiary_acct);
-        let nft_id = setup_registered_trader(
-            framework, deployer, trustee, beneficiary_addr,
-        );
-        let token_addr = get_test_token_addr();
-
-        // Deposit funds
-        escrow::deposit(trustee, token_addr, FA_AMOUNT);
-
-        // Start holding period and wait for expiry (30 days)
-        escrow::start_holding_period(beneficiary_acct, nft_id);
-        advance_time(framework, 31 * SECONDS_PER_DAY);
-
-        // Block NFT with enforcement far in the future (grace active)
-        pool_config::block_nft_for_test(nft_id, @0xDEAD, 9999);
-
-        // Try claim_all during grace -- should abort E_BLOCKED_GRACE_PERIOD
-        escrow::claim_all(beneficiary_acct, nft_id);
-    }
+    // C-NO-PT-WD: R52 blocked-grace tests deleted alongside the per-token
+    // exit functions. Equivalent E_BLOCKED_GRACE_PERIOD coverage lives
+    // in tokens_tests.move (test_tk_rushed_supra_blocked_grace,
+    // test_tk_claim_all_supra_blocked_grace).
 
     // ================================================================
     // HEARTBEAT TESTS
@@ -1385,11 +1127,9 @@ module deadmkt::escrow_tests {
         escrow::heartbeat(trustee);
         assert!(pool_config::get_live_nft_count() == 1, 10501);
 
-        // Withdraw all so we can deregister (requires zero balance)
-        // Use claim_all via beneficiary after holding period
-        escrow::start_holding_period(beneficiary_acct, nft_id);
-        advance_time(framework, 31 * SECONDS_PER_DAY);
-        escrow::claim_all(beneficiary_acct, nft_id);
+        // Drain escrow so we can deregister (requires zero balance).
+        // C-NO-PT-WD: claim_all is gone -- use the test-only drain helper.
+        escrow::drain_balances_for_test(nft_id);
 
         // Deregister
         escrow::deregister_trader(beneficiary_acct, nft_id);
@@ -1428,10 +1168,9 @@ module deadmkt::escrow_tests {
         assert!(pool_config::get_live_nft_count() == 0, 10602);
         assert!(pool_config::get_active_heartbeat_count() == 0, 10603);
 
-        // Drain escrow so we can deregister
-        escrow::start_holding_period(beneficiary_acct, nft_id);
-        advance_time(framework, 31 * SECONDS_PER_DAY);
-        escrow::claim_all(beneficiary_acct, nft_id);
+        // Drain escrow so we can deregister.
+        // C-NO-PT-WD: claim_all is gone -- use the test-only drain helper.
+        escrow::drain_balances_for_test(nft_id);
 
         // Deregister -- remove_heartbeat is no-op (already reaped)
         escrow::deregister_trader(beneficiary_acct, nft_id);
@@ -1536,10 +1275,9 @@ module deadmkt::escrow_tests {
         advance_blocks(framework, 121);
         pool_config::auto_adjust_pools();
 
-        // Drain escrow via claim_all
-        escrow::start_holding_period(beneficiary_acct, nft_id);
-        advance_time(framework, 31 * SECONDS_PER_DAY);
-        escrow::claim_all(beneficiary_acct, nft_id);
+        // Drain escrow.
+        // C-NO-PT-WD: claim_all is gone -- use the test-only drain helper.
+        escrow::drain_balances_for_test(nft_id);
 
         // Try heartbeat with zero escrow -- should fail
         escrow::heartbeat(trustee);
