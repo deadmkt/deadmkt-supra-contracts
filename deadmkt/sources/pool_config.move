@@ -321,12 +321,18 @@ module deadmkt::pool_config {
             anchor_batch_id: 0,
         });
 
+        // PC1 (2026-05-22): init_module defaults now reflect mainnet
+        // production targets. Previous values (1300/1800/800/10) were
+        // placeholders that every deploy overrode via update_pool_sizing.
+        // The production target is target=320 (pools split around 440-trustee
+        // mark, merge below 200), with a 2-batch cooldown for quicker
+        // re-sharding.
         move_to(deployer, PoolConfig {
             num_pools: 1,
-            target_pool_size: 1300,
-            split_threshold: 1800,
-            merge_threshold: 800,
-            adjustment_cooldown: 10,
+            target_pool_size: 320,
+            split_threshold: 440,
+            merge_threshold: 200,
+            adjustment_cooldown: 2,
             last_adjustment_batch: 0,
             live_nft_count: 0,
             has_pending_adjustment: false,
@@ -351,10 +357,15 @@ module deadmkt::pool_config {
             records: table::new(),
         });
 
+        // PC1: timeout_batches bumped from 50 to 500 to match the
+        // production-target heartbeat window used in every DMKT12+ deploy.
+        // recommended_interval stays at 10 per the PC1 spec (the runbook
+        // bumps it to 100 post-deploy; spec didn't mandate the init
+        // change). Invariant: timeout >= 2 * interval (500 >= 20, OK).
         move_to(deployer, HeartbeatRegistry {
             heartbeats: table::new(),
             active_nfts: vector::empty(),
-            timeout_batches: 50,
+            timeout_batches: 500,
             recommended_interval: 10,
             sweep_cursor: 0,
             sweep_batch_size: 50,

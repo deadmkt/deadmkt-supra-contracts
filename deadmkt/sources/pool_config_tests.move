@@ -66,7 +66,7 @@ module deadmkt::pool_config_tests {
         // Pool state defaults
         assert!(pool_config::get_num_pools() == 1, 102);
         assert!(pool_config::get_live_nft_count() == 0, 103);
-        assert!(pool_config::get_target_pool_size() == 1300, 104);
+        assert!(pool_config::get_target_pool_size() == 320, 104);  // PC1 default
 
         // Pause state
         assert!(pool_config::is_paused() == false, 105);
@@ -787,11 +787,11 @@ module deadmkt::pool_config_tests {
     fun test_update_pool_sizing(framework: &signer, deployer: &signer) {
         setup_test(framework, deployer);
 
-        // Verify defaults
-        assert!(pool_config::get_target_pool_size() == 1300, 8001);
-        assert!(pool_config::get_split_threshold() == 1800, 8002);
-        assert!(pool_config::get_merge_threshold() == 800, 8003);
-        assert!(pool_config::get_adjustment_cooldown() == 10, 8004);
+        // Verify defaults (PC1 production targets, 2026-05-22)
+        assert!(pool_config::get_target_pool_size() == 320, 8001);
+        assert!(pool_config::get_split_threshold() == 440, 8002);
+        assert!(pool_config::get_merge_threshold() == 200, 8003);
+        assert!(pool_config::get_adjustment_cooldown() == 2, 8004);
 
         // Update to test values
         pool_config::update_pool_sizing(deployer, 3, 5, 2, 2);
@@ -830,12 +830,14 @@ module deadmkt::pool_config_tests {
     // Heartbeat: init_module defaults (T-HB-34)
     // ================================================================
 
-    // T-HB-34: init_module defaults pass cross-validation (50 >= 2 * 10)
+    // T-HB-34: init_module defaults pass cross-validation (500 >= 2 * 10).
+    // Defaults bumped in PC1 (2026-05-22): timeout 50 -> 500 to match the
+    // production-target heartbeat window. recommended_interval stays at 10.
     #[test(framework = @0x1, deployer = @deadmkt)]
     fun test_hb_init_defaults(framework: &signer, deployer: &signer) {
         setup_test(framework, deployer);
 
-        assert!(pool_config::get_heartbeat_timeout() == 50, 9001);
+        assert!(pool_config::get_heartbeat_timeout() == 500, 9001);
         assert!(pool_config::get_recommended_heartbeat_interval() == 10, 9002);
         assert!(pool_config::get_sweep_batch_size() == 50, 9003);
         assert!(pool_config::get_sweep_cursor() == 0, 9004);
@@ -896,12 +898,12 @@ module deadmkt::pool_config_tests {
     fun test_hb_update_interval(framework: &signer, deployer: &signer) {
         setup_test(framework, deployer);
 
-        // Default timeout is 50, interval can be up to 25
+        // PC1 default timeout is 500, so interval can be up to 250
         pool_config::update_heartbeat_interval(deployer, 5);
         assert!(pool_config::get_recommended_heartbeat_interval() == 5, 9301);
 
         // Timeout and sweep unchanged
-        assert!(pool_config::get_heartbeat_timeout() == 50, 9302);
+        assert!(pool_config::get_heartbeat_timeout() == 500, 9302);
         assert!(pool_config::get_sweep_batch_size() == 50, 9303);
     }
 
@@ -919,17 +921,17 @@ module deadmkt::pool_config_tests {
     #[expected_failure] // E_INTERVAL_TOO_HIGH
     fun test_hb_interval_too_high(framework: &signer, deployer: &signer) {
         setup_test(framework, deployer);
-        // Default timeout is 50, so interval must be <= 25
-        pool_config::update_heartbeat_interval(deployer, 30);
+        // PC1 default timeout is 500, so interval must be <= 250
+        pool_config::update_heartbeat_interval(deployer, 260);
     }
 
     // T-HB-33: update_heartbeat_interval accepts interval == timeout / 2 (boundary)
     #[test(framework = @0x1, deployer = @deadmkt)]
     fun test_hb_interval_exact_boundary(framework: &signer, deployer: &signer) {
         setup_test(framework, deployer);
-        // Default timeout is 50, so interval = 25 is exactly timeout/2
-        pool_config::update_heartbeat_interval(deployer, 25);
-        assert!(pool_config::get_recommended_heartbeat_interval() == 25, 9401);
+        // PC1 default timeout is 500, so interval = 250 is exactly timeout/2
+        pool_config::update_heartbeat_interval(deployer, 250);
+        assert!(pool_config::get_recommended_heartbeat_interval() == 250, 9401);
     }
 
     // T-HB-15: update_sweep_batch_size -- admin happy path
@@ -940,8 +942,8 @@ module deadmkt::pool_config_tests {
         pool_config::update_sweep_batch_size(deployer, 200);
         assert!(pool_config::get_sweep_batch_size() == 200, 9501);
 
-        // Timeout and interval unchanged
-        assert!(pool_config::get_heartbeat_timeout() == 50, 9502);
+        // Timeout and interval unchanged (PC1 defaults)
+        assert!(pool_config::get_heartbeat_timeout() == 500, 9502);
         assert!(pool_config::get_recommended_heartbeat_interval() == 10, 9503);
     }
 
