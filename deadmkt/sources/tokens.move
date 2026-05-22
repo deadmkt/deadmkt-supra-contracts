@@ -111,7 +111,7 @@ module deadmkt::tokens {
     const E_HAS_ACTIVE_LOCKS: u64 = 27;
     const E_NOT_ADMIN: u64 = 28;
     const E_ALREADY_INITIALIZED: u64 = 29;
-    const E_VRF_NOT_INITIALIZED: u64 = 30;
+    const E_DVRF_NOT_INITIALIZED: u64 = 30;
     const E_AMOUNT_BELOW_TRADE_MIN: u64 = 31;
     const E_DUST_TOO_LARGE: u64 = 32;
     const E_SELF_DONATE: u64 = 33;
@@ -217,15 +217,15 @@ module deadmkt::tokens {
     }
 
     // ================================================================
-    // dVRF V3 -- Permit-based capability for Supra VRF requests
+    // dVRF V3 -- Permit-based capability for Supra dVRF requests
     // ================================================================
 
-    /// Module identifier for the VRF permit (used as type parameter).
-    struct DeadMKTVrf has store {}
+    /// Module identifier for the dVRF permit (used as type parameter).
+    struct DeadMKTDvrf has store {}
 
-    /// Stores the VRF permit capability. Created once via init_vrf().
-    struct VrfPermitCap has key {
-        permit: SupraVRFPermit<DeadMKTVrf>,
+    /// Stores the dVRF permit capability. Created once via init_dvrf().
+    struct DvrfPermitCap has key {
+        permit: SupraVRFPermit<DeadMKTDvrf>,
     }
 
     // ================================================================
@@ -246,7 +246,7 @@ module deadmkt::tokens {
     }
 
     #[event]
-    struct VdrfTriggered has drop, store {
+    struct DvrfTriggered has drop, store {
         trigger_address: address,
         supra_committed: u64,
         m_amount: u64,
@@ -256,7 +256,7 @@ module deadmkt::tokens {
     }
 
     #[event]
-    struct VdrfPeriodSet has drop, store {
+    struct DvrfPeriodSet has drop, store {
         roll_result: u64,
         hold_duration_secs: u64,
         period_end: u64,
@@ -477,27 +477,31 @@ module deadmkt::tokens {
     }
 
     // ================================================================
-    // init_vrf -- one-time setup for dVRF V3 permit
+    // init_dvrf -- one-time setup for dVRF V3 permit
     //
     // Call after deploy + wallet whitelisting:
     //   1. deposit::whitelist_client_address(admin, max_txn_fee)
     //   2. Deploy contract
-    //   3. init_vrf(admin)
+    //   3. init_dvrf(admin)
     //   4. deposit::deposit_fund_v2(admin, @deadmkt, amount)
     //   5. update_mint_config(..., dvrf_enabled: true)
+    //
+    // NB: the framework helper is still named `deposit::init_vrf_module`
+    // -- it's an upstream Supra API we can't rename. Our entry function
+    // calls it but exposes the dVRF-consistent name to operators.
     // ================================================================
 
-    public entry fun init_vrf(
+    public entry fun init_dvrf(
         admin: &signer,
     ) {
         let admin_addr = signer::address_of(admin);
         assert!(admin_addr == pool_config::get_admin(),
             error::permission_denied(E_NOT_ADMIN));
-        assert!(!exists<VrfPermitCap>(@deadmkt),
+        assert!(!exists<DvrfPermitCap>(@deadmkt),
             error::already_exists(E_ALREADY_INITIALIZED));
 
-        let permit = deposit::init_vrf_module<DeadMKTVrf>(admin);
-        move_to(admin, VrfPermitCap { permit });
+        let permit = deposit::init_vrf_module<DeadMKTDvrf>(admin);
+        move_to(admin, DvrfPermitCap { permit });
     }
 
     // ================================================================
@@ -622,7 +626,7 @@ module deadmkt::tokens {
         m_amount: u64,
         k_amount: u64,
         t_amount: u64,
-    ) acquires GlobalMintState, NftMintState, PendingMintEscrow, MintConfig, VrfPermitCap, Treasury, TokenCaps {
+    ) acquires GlobalMintState, NftMintState, PendingMintEscrow, MintConfig, DvrfPermitCap, Treasury, TokenCaps {
         let caller_addr = signer::address_of(caller);
         let now = timestamp::now_seconds();
 
@@ -709,7 +713,7 @@ module deadmkt::tokens {
                 gs.pending_trigger_t = t_amount;
                 gs.pending_since = block::get_current_block_height();
 
-                event::emit(VdrfTriggered {
+                event::emit(DvrfTriggered {
                     trigger_address: caller_addr,
                     supra_committed: supra_cost,
                     m_amount, k_amount, t_amount,
@@ -720,10 +724,10 @@ module deadmkt::tokens {
                 // If not enabled, state stays DVRF_PENDING for admin_trigger_roll.
                 let mint_config = borrow_global<MintConfig>(@deadmkt);
                 if (mint_config.dvrf_enabled) {
-                    assert!(exists<VrfPermitCap>(@deadmkt),
-                        error::not_found(E_VRF_NOT_INITIALIZED));
-                    let permit = &borrow_global<VrfPermitCap>(@deadmkt).permit;
-                    supra_vrf::rng_request_v2<DeadMKTVrf>(
+                    assert!(exists<DvrfPermitCap>(@deadmkt),
+                        error::not_found(E_DVRF_NOT_INITIALIZED));
+                    let permit = &borrow_global<DvrfPermitCap>(@deadmkt).permit;
+                    supra_vrf::rng_request_v2<DeadMKTDvrf>(
                         permit,
                         string::utf8(b"dvrf_callback"),
                         1,                    // 1 random number
@@ -809,7 +813,7 @@ module deadmkt::tokens {
             let nft_state = borrow_global_mut<NftMintState>(trigger_addr);
             nft_state.pending_mint = option::some(pending);
 
-            event::emit(VdrfPeriodSet {
+            event::emit(DvrfPeriodSet {
                 roll_result: roll,
                 hold_duration_secs: hold_duration,
                 period_end,
@@ -998,7 +1002,7 @@ module deadmkt::tokens {
     //   - Only callable when state == DVRF_PENDING (no-op otherwise)
     //   - Only callable after dvrf_timeout_blocks have passed
     //   - SUPRA is refunded to the original trigger trustee, not the caller
-    //   - No trust required: the timeout proves the VRF failed
+    //   - No trust required: the timeout proves the dVRF failed
     //
     // The caller pays gas. The trigger trustee gets their SUPRA back.
     // Global state resets to AWAITING_TRIGGER so minting resumes.
