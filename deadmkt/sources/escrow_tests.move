@@ -26,6 +26,7 @@ module deadmkt::escrow_tests {
     use deadmkt::nft;
     use deadmkt::escrow;
     use deadmkt::pool_config;
+    use deadmkt::ops_treasury;
 
     // ================================================================
     // Constants
@@ -106,6 +107,7 @@ module deadmkt::escrow_tests {
 
         // Modules (dependency order)
         pool_config::init_for_test(deployer);
+        ops_treasury::init_for_test(deployer);
         nft::init_for_test(deployer);
         escrow::init_for_test(deployer);
 
@@ -243,7 +245,7 @@ module deadmkt::escrow_tests {
         let trustee_addr = signer::address_of(trustee);
         fund_supra(trustee_addr, DEFAULT_BOND);
         fund_supra(beneficiary_addr, 0);
-        nft::mint_pair(trustee, dummy_pubkey(pubkey_seed), beneficiary_addr);
+        nft::mint_pair(trustee, dummy_pubkey(pubkey_seed), beneficiary_addr, trustee_addr);
         let (_, nft_id) = nft::get_trustee_nft_id(trustee_addr);
         nft_id
     }
@@ -873,7 +875,7 @@ module deadmkt::escrow_tests {
         let _nft_id1 = mint_nft_pair(trustee, signer::address_of(beneficiary_acct), 0xAA);
         fund_supra(signer::address_of(trustee2), DEFAULT_BOND);
         fund_supra(@0xDEAF, 0);
-        nft::mint_pair(trustee2, dummy_pubkey(0xBB), @0xDEAF);
+        nft::mint_pair(trustee2, dummy_pubkey(0xBB), @0xDEAF, signer::address_of(trustee2));
         let (_, nft_id2) = nft::get_trustee_nft_id(signer::address_of(trustee2));
         // trustee tries to register with trustee2's nft_id
         escrow::register_trader(trustee, nft_id2, 30, true); // E_NFT_MISMATCH
