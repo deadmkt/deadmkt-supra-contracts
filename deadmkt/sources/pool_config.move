@@ -1403,6 +1403,17 @@ module deadmkt::pool_config {
     }
 
     #[test_only]
+    /// Test helper: bump live_nft_count for a freshly registered trader
+    /// without depositing tokens / sending a real heartbeat first.
+    /// Mirrors the side effect of pool_config::record_heartbeat for nft_id's
+    /// first heartbeat (increment_live_nft_count + create Heartbeats entry).
+    public fun record_heartbeat_for_test(nft_id: u64)
+        acquires HeartbeatRegistry, BatchParams, BatchEpoch, PoolConfig
+    {
+        record_heartbeat(nft_id)
+    }
+
+    #[test_only]
     /// Test helper: block an NFT with given enforcement_at_batch.
     /// Bypasses friend restriction for escrow/nft test fixtures.
     public fun block_nft_for_test(

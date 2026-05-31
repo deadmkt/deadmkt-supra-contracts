@@ -176,10 +176,14 @@ module deadmkt::ops_treasury {
             coin::register<SupraCoin>(&resource_signer);
         };
 
+        // Treasury starts at 0 SUPRA, which is below any positive threshold.
+        // Initialise the flag to reflect the actual state -- the first
+        // state-changing operation that crosses ABOVE the threshold will
+        // emit TreasuryRecovered, which is the correct first transition.
         move_to(deployer, OpsTreasury {
             signer_cap,
             resource_address,
-            is_below_low_balance_threshold: false,
+            is_below_low_balance_threshold: true,
         });
 
         move_to(deployer, OpsTreasuryConfig {

@@ -94,7 +94,8 @@ module deadmkt::ops_treasury_tests {
         assert!(!ops_treasury::is_admin_burned(), 107);
 
         assert!(ops_treasury::get_ops_treasury_balance() == 0, 108);
-        assert!(!ops_treasury::is_below_low_balance(), 109);
+        // Treasury starts at 0 SUPRA -- below the default 17,280 threshold.
+        assert!(ops_treasury::is_below_low_balance(), 109);
     }
 
     // ================================================================
@@ -247,18 +248,23 @@ module deadmkt::ops_treasury_tests {
         let donor_addr = signer::address_of(donor);
         fund_account(donor_addr, 100_000_000_000_000);  // 1M SUPRA
 
-        // Start: treasury = 0, threshold = 17,280 SUPRA. After init the
-        // flag is FALSE (we initialise the OpsTreasury without checking),
-        // and the first state-changing call sets it.
-        assert!(!ops_treasury::is_below_low_balance(), 800);
+        // Start: treasury = 0, threshold = 17,280 SUPRA. Init sets flag to TRUE
+        // (treasury starts below any positive threshold).
+        assert!(ops_treasury::is_below_low_balance(), 800);
 
-        // Donate a small amount (still below threshold).
-        ops_treasury::donate(donor, 1_000_000_000_000);   // 10K SUPRA, below 17,280
+        // Donate a small amount, still below the 17,280 SUPRA threshold.
+        // Flag stays TRUE; no transition event (only emits on state CHANGE).
+        ops_treasury::donate(donor, 1_000_000_000_000);   // 10K SUPRA
         assert!(ops_treasury::is_below_low_balance(), 801);
 
-        // Donate enough to cross above the threshold.
-        ops_treasury::donate(donor, 10_000_000_000_000);  // +100K SUPRA, now > 17,280
+        // Donate enough to cross above the threshold -- flag flips to FALSE,
+        // TreasuryRecovered event fires.
+        ops_treasury::donate(donor, 1_000_000_000_000);   // +10K SUPRA, now 20K > 17,280
         assert!(!ops_treasury::is_below_low_balance(), 802);
+
+        // Going further still above the threshold -- no transition.
+        ops_treasury::donate(donor, 1_000_000_000_000);   // +10K SUPRA, now 30K
+        assert!(!ops_treasury::is_below_low_balance(), 803);
     }
 
     // ================================================================
@@ -294,6 +300,56 @@ module deadmkt::ops_treasury_tests {
 
         // Should abort E_AUTOMATION_OWNER_FUNDED (owner already >= 10K).
         ops_treasury::top_up_automation_owner(caller);
+    }
+
+    // ================================================================
+    // T9b: top_up_automation_owner happy path
+    //   Owner empty, ops_treasury funded -> 10K SUPRA transfer succeeds.
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, donor = @0xD1, caller = @0xC1, owner = @0xE1)]
+    fun test_t9b_automation_top_up_happy(
+        framework: &signer, deployer: &signer, donor: &signer, caller: &signer, owner: &signer,
+    ) acquires TestMintCap {
+        setup_test(framework, deployer);
+
+        let owner_addr = signer::address_of(owner);
+        let caller_addr = signer::address_of(caller);
+        let donor_addr = signer::address_of(donor);
+
+        if (!account::exists_at(caller_addr)) {
+            account::create_account_for_test(caller_addr);
+        };
+        fund_account(owner_addr, 0);          // empty owner
+        fund_account(donor_addr, 5_000_000_000_000); // 50K SUPRA
+
+        // Point ops_treasury at this owner.
+        ops_treasury::update_config(
+            deployer,
+            ops_treasury::get_mint_fee(),
+            ops_treasury::get_dvrf_top_up_amount(),
+            ops_treasury::get_donation_cap(),
+            ops_treasury::get_decay_per_period(),
+            ops_treasury::get_decay_period_secs(),
+            owner_addr,
+            ops_treasury::get_low_balance_threshold(),
+        );
+
+        // Fund ops_treasury with enough for the top-up.
+        ops_treasury::donate(donor, 2_000_000_000_000);  // 20K SUPRA
+        let treasury_before = ops_treasury::get_ops_treasury_balance();
+        assert!(treasury_before >= 1_000_000_000_000, 950);  // >= 10K top-up
+
+        ops_treasury::top_up_automation_owner(caller);
+
+        // Owner received exactly AUTOMATION_OWNER_TOP_UP_AMOUNT (10K SUPRA).
+        let owner_balance_after = coin::balance<SupraCoin>(owner_addr);
+        let expected_top_up = ops_treasury::get_automation_owner_top_up_amount();
+        assert!(owner_balance_after == expected_top_up, 951);
+
+        // ops_treasury reduced by exactly that amount.
+        let treasury_after = ops_treasury::get_ops_treasury_balance();
+        assert!(treasury_after == treasury_before - expected_top_up, 952);
     }
 
     // ================================================================
