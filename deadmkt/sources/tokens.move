@@ -1789,4 +1789,40 @@ module deadmkt::tokens {
     ) acquires GlobalMintState, NftMintState, PendingMintEscrow, MintConfig {
         process_roll(roll);
     }
+
+    /// Test helper: poke a PendingMint into NftMintState at the trustee's
+    /// address without staging Treasury / PendingMintEscrow / dVRF state.
+    /// Used by exits_tests to exercise the rev6 pending-mint guard on
+    /// execute_burn_pair.
+    #[test_only]
+    public fun set_pending_mint_for_test(
+        trustee: &signer,
+        m_amount: u64,
+        k_amount: u64,
+        t_amount: u64,
+        supra_cost: u64,
+        claimable_at: u64,
+    ) acquires NftMintState {
+        let addr = signer::address_of(trustee);
+        let pm = PendingMint { m_amount, k_amount, t_amount, supra_cost, claimable_at };
+        if (!exists<NftMintState>(addr)) {
+            move_to(trustee, NftMintState {
+                first_mint_completed: false,
+                pending_mint: option::some(pm),
+            });
+        } else {
+            let st = borrow_global_mut<NftMintState>(addr);
+            st.pending_mint = option::some(pm);
+        };
+    }
+
+    /// Test helper: clear PendingMint from NftMintState. Mirror of the
+    /// above; used by tests that want to exercise the post-resolve path.
+    #[test_only]
+    public fun clear_pending_mint_for_test(addr: address) acquires NftMintState {
+        if (exists<NftMintState>(addr)) {
+            let st = borrow_global_mut<NftMintState>(addr);
+            st.pending_mint = option::none();
+        };
+    }
 }

@@ -63,6 +63,12 @@ module deadmkt::exits {
     const E_BURN_COOLDOWN: u64 = 6;            // R51: cooldown not elapsed since deregistration
     const E_BOOTSTRAP_LOCKOUT: u64 = 7;        // cohort < 5 NFTs and < 1 day old
     const E_NFT_NOT_FOUND: u64 = 8;
+    const E_PENDING_MINT_ACTIVE: u64 = 9;      // execute: trustee has unclaimed PendingMint
+                                               // (would orphan token-backing SUPRA in
+                                               // PendingMintEscrow). Trustee must wait for
+                                               // hold to expire and claim_mint first, or
+                                               // call cancel_pending_mint if still in the
+                                               // dVRF-pending window.
 
     // ================================================================
     // Constants
@@ -187,6 +193,24 @@ module deadmkt::exits {
             );
             true
         };
+
+        // ---- 3b. Pending-mint guard (rev6) ----
+        //
+        // If the trustee triggered a token mint but never claimed it, its
+        // SUPRA backing sits in tokens::PendingMintEscrow keyed to a
+        // PendingMint record at trustee_addr. destroy_pair would not touch
+        // that record, and a post-burn claim_mint would abort inside
+        // escrow::deposit (WithdrawalConfig torn down by deregister_for_exit,
+        // is_trustee returns false) -- stranding the SUPRA permanently.
+        //
+        // Block the exit until the trustee resolves the pending mint:
+        //   - if still in the dVRF-pending window: cancel_pending_mint
+        //   - if past hold: claim_mint
+        // Either path drains PendingMintEscrow cleanly.
+        assert!(
+            !tokens::has_pending_mint(trustee_addr),
+            error::invalid_state(E_PENDING_MINT_ACTIVE)
+        );
 
         // ---- 4. R51 burn cooldown carry-forward ----
 

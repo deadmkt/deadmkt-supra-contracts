@@ -576,4 +576,98 @@ module deadmkt::exits_tests {
         // which is > max_refund so the cap binds, not the pro_rata.
         assert!(pool_config::get_live_nft_count() == 5, 1402);
     }
+
+    // ================================================================
+    // T15: rev6 pending-mint guard blocks execute_burn_pair
+    //
+    // Scenario: trustee minted NFT + triggered first-mint (SUPRA sits in
+    // PendingMintEscrow); during the hold window the beneficiary
+    // requests burn and the trustee tries to execute. Without the rev6
+    // guard, this would orphan the PendingMintEscrow SUPRA (claim_mint
+    // would later abort inside escrow::deposit). With the guard, execute
+    // aborts with E_PENDING_MINT_ACTIVE.
+    //
+    // Uses tokens::set_pending_mint_for_test to poke pending_mint state
+    // without staging the dVRF + Treasury flow.
+    // ================================================================
+
+    #[test(
+        framework = @0x1, deployer = @deadmkt,
+        t1 = @0xA1, t2 = @0xA2, t3 = @0xA3, t4 = @0xA4, t5 = @0xA5,
+        beneficiary = @0xB1,
+    )]
+    #[expected_failure(abort_code = 0x30009, location = deadmkt::exits)]
+    fun test_t15_pending_mint_blocks_exit(
+        framework: &signer, deployer: &signer,
+        t1: &signer, t2: &signer, t3: &signer, t4: &signer, t5: &signer,
+        beneficiary: &signer,
+    ) acquires TestMintCap {
+        setup_test(framework, deployer);
+        let ben_addr = signer::address_of(beneficiary);
+
+        // 5 NFTs to clear the bootstrap count gate.
+        let nft1 = mint_and_register(t1, 0x01, ben_addr);
+        let _ = mint_and_register(t2, 0x02, ben_addr);
+        let _ = mint_and_register(t3, 0x03, ben_addr);
+        let _ = mint_and_register(t4, 0x04, ben_addr);
+        let _ = mint_and_register(t5, 0x05, ben_addr);
+        advance_time(framework, BOOTSTRAP_GRACE_SECS + 1);
+
+        // Trustee t1 has a pending mint waiting on the 8-day hold.
+        tokens::set_pending_mint_for_test(
+            t1,
+            100_000,           // m_amount
+            100_000,           // k_amount
+            100_000,           // t_amount
+            100_000_000_000,   // supra_cost (1,000 SUPRA token-backing)
+            timestamp::now_seconds() + 691_200, // claimable_at = +8 days
+        );
+        assert!(tokens::has_pending_mint(signer::address_of(t1)), 1500);
+
+        exits::request_burn_pair(beneficiary, nft1);
+        // rev6 guard: aborts with E_PENDING_MINT_ACTIVE
+        // (error::invalid_state = 0x3, code 9 -> 0x30009)
+        exits::execute_burn_pair(t1, nft1);
+    }
+
+    // ================================================================
+    // T16: clearing the pending mint unblocks execute_burn_pair (rev6)
+    // ================================================================
+
+    #[test(
+        framework = @0x1, deployer = @deadmkt,
+        t1 = @0xA1, t2 = @0xA2, t3 = @0xA3, t4 = @0xA4, t5 = @0xA5,
+        beneficiary = @0xB1,
+    )]
+    fun test_t16_pending_mint_cleared_unblocks_exit(
+        framework: &signer, deployer: &signer,
+        t1: &signer, t2: &signer, t3: &signer, t4: &signer, t5: &signer,
+        beneficiary: &signer,
+    ) acquires TestMintCap {
+        setup_test(framework, deployer);
+        let ben_addr = signer::address_of(beneficiary);
+        let t1_addr = signer::address_of(t1);
+
+        let nft1 = mint_and_register(t1, 0x01, ben_addr);
+        let _ = mint_and_register(t2, 0x02, ben_addr);
+        let _ = mint_and_register(t3, 0x03, ben_addr);
+        let _ = mint_and_register(t4, 0x04, ben_addr);
+        let _ = mint_and_register(t5, 0x05, ben_addr);
+        advance_time(framework, BOOTSTRAP_GRACE_SECS + 1);
+
+        tokens::set_pending_mint_for_test(
+            t1, 100_000, 100_000, 100_000, 100_000_000_000,
+            timestamp::now_seconds() + 691_200,
+        );
+        assert!(tokens::has_pending_mint(t1_addr), 1600);
+
+        // Simulates the trustee resolving the pending mint (claim_mint
+        // or cancel_pending_mint, depending on which window they're in).
+        tokens::clear_pending_mint_for_test(t1_addr);
+        assert!(!tokens::has_pending_mint(t1_addr), 1601);
+
+        exits::request_burn_pair(beneficiary, nft1);
+        exits::execute_burn_pair(t1, nft1);
+        assert!(nft::is_burned(nft1), 1602);
+    }
 }
