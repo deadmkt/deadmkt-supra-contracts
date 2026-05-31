@@ -89,6 +89,8 @@ module deadmkt::ops_treasury_tests {
         assert!(ops_treasury::get_decay_period_secs() == 2_592_000, 103);             // 30 days
         assert!(ops_treasury::get_dvrf_top_up_amount() == 100_000_000_000, 104);      // 1,000 SUPRA
         assert!(ops_treasury::get_low_balance_threshold() == 1_728_000_000_000, 105); // 17,280 SUPRA
+        // rev5: max_refund_bps default = 9500 (95%).
+        assert!(ops_treasury::get_max_refund_bps() == 9_500, 106);
 
         assert!(ops_treasury::get_admin() == @deadmkt, 106);
         assert!(!ops_treasury::is_admin_burned(), 107);
@@ -173,6 +175,7 @@ module deadmkt::ops_treasury_tests {
             ops_treasury::get_decay_period_secs(),
             @deadmkt,
             ops_treasury::get_low_balance_threshold(),
+            ops_treasury::get_max_refund_bps(),
         );
 
         assert!(ops_treasury::get_mint_fee() == new_mint_fee, 500);
@@ -204,6 +207,7 @@ module deadmkt::ops_treasury_tests {
             ops_treasury::get_decay_period_secs(),
             @deadmkt,
             ops_treasury::get_low_balance_threshold(),
+            ops_treasury::get_max_refund_bps(),
         );
     }
 
@@ -232,6 +236,7 @@ module deadmkt::ops_treasury_tests {
             ops_treasury::get_decay_period_secs(),
             @deadmkt,
             ops_treasury::get_low_balance_threshold(),
+            ops_treasury::get_max_refund_bps(),
         );
     }
 
@@ -296,6 +301,7 @@ module deadmkt::ops_treasury_tests {
             ops_treasury::get_decay_period_secs(),
             owner_addr,
             ops_treasury::get_low_balance_threshold(),
+            ops_treasury::get_max_refund_bps(),
         );
 
         // Should abort E_AUTOMATION_OWNER_FUNDED (owner already >= 10K).
@@ -333,6 +339,7 @@ module deadmkt::ops_treasury_tests {
             ops_treasury::get_decay_period_secs(),
             owner_addr,
             ops_treasury::get_low_balance_threshold(),
+            ops_treasury::get_max_refund_bps(),
         );
 
         // Fund ops_treasury with enough for the top-up.
@@ -380,6 +387,7 @@ module deadmkt::ops_treasury_tests {
             ops_treasury::get_decay_period_secs(),
             owner_addr,
             ops_treasury::get_low_balance_threshold(),
+            ops_treasury::get_max_refund_bps(),
         );
 
         // ops_treasury balance is 0 (< 10K), so abort E_OPS_TREASURY_INSUFFICIENT.

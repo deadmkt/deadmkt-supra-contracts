@@ -389,15 +389,18 @@ module deadmkt::exits_tests {
         exits::request_burn_pair(beneficiary, nft1);
         exits::execute_burn_pair(t1, nft1);
 
-        // Expected nominal = mint_fee - decay_per_period * tenure / period_secs
-        //                  = 100_000_000_000 - 5_000_000_000 * (15*86400) / 2_592_000
-        //                  = 100_000_000_000 - 5_000_000_000 / 2  = 97_500_000_000
-        let expected_nominal: u64 = MINT_FEE - (DECAY_PER_PERIOD * (15 * 86_400)) / DECAY_PERIOD_SECS;
-        // pro_rata = 5000 SUPRA / 5 = 1000 SUPRA  > nominal, so refund = nominal.
+        // rev5: nominal starts at max_refund = mint_fee * 9500 / 10_000 = 950 SUPRA,
+        // then decays. Expected nominal at day 15:
+        //   max_refund = 100_000_000_000 * 9500 / 10_000 = 95_000_000_000  (950 SUPRA)
+        //   decay      = 5_000_000_000 * (15*86_400) / 2_592_000 = 2_500_000_000  (25 SUPRA)
+        //   nominal    = max_refund - decay = 92_500_000_000  (925 SUPRA)
+        let max_refund: u64 = (MINT_FEE * 9_500) / 10_000;
+        let expected_nominal: u64 = max_refund - (DECAY_PER_PERIOD * (15 * 86_400)) / DECAY_PERIOD_SECS;
+        // pro_rata = 5000 SUPRA / 5 = 1000 SUPRA > nominal, so refund = nominal.
         let sponsor_balance_after = coin::balance<SupraCoin>(t1_addr);
         let actual_refund = sponsor_balance_after - sponsor_balance_before;
         assert!(actual_refund == expected_nominal, 1102);
-        assert!(actual_refund == 97_500_000_000, 1103);  // 975 SUPRA
+        assert!(actual_refund == 92_500_000_000, 1103);  // 925 SUPRA (was 975 pre-rev5)
 
         // Treasury reduced by exactly the refund (no carve-out, no other flow).
         assert!(ops_treasury::get_ops_treasury_balance() == MINT_FEE * 5 - actual_refund, 1104);
@@ -501,9 +504,10 @@ module deadmkt::exits_tests {
 
         advance_time(framework, 30 * 86_400);
 
-        // At day 30: nominal = 1000 - 50 = 950 SUPRA. pro_rata = 5000/5 = 1000.
-        // refund = min(950, 1000) = 950.
-        let expected: u64 = 95_000_000_000;
+        // rev5: max_refund = 950 SUPRA. decay at day 30 = 50 SUPRA.
+        // nominal = 950 - 50 = 900 SUPRA. pro_rata = 5000/5 = 1000.
+        // refund = min(900, 1000) = 900.
+        let expected: u64 = 90_000_000_000;
         let previewed = exits::preview_burn_refund(nft1);
         assert!(previewed == expected, 1300);
 
@@ -513,5 +517,63 @@ module deadmkt::exits_tests {
         exits::execute_burn_pair(t1, nft1);
         let actual = coin::balance<SupraCoin>(t1_addr) - sponsor_before;
         assert!(actual == previewed, 1301);
+    }
+
+    // ================================================================
+    // T14: max_refund cap proves day-0 flip is unprofitable
+    //
+    // Mint 5 to clear count lockout, advance past time lockout, then mint
+    // a 6th. The 6th NFT's tenure is ~0 -> decay ~0 -> nominal would be
+    // ~mint_fee (1000) without the rev5 cap. With the cap, nominal = 950.
+    // Burning the 6th NFT at tenure ~0 -> sponsor receives 950, losing 50
+    // SUPRA vs the mint_fee they paid. This is the flip disincentive.
+    // ================================================================
+
+    #[test(
+        framework = @0x1, deployer = @deadmkt,
+        t1 = @0xA1, t2 = @0xA2, t3 = @0xA3, t4 = @0xA4, t5 = @0xA5,
+        t6 = @0xA6,
+        beneficiary = @0xB1,
+    )]
+    fun test_t14_max_refund_caps_short_tenure(
+        framework: &signer, deployer: &signer,
+        t1: &signer, t2: &signer, t3: &signer, t4: &signer, t5: &signer,
+        t6: &signer,
+        beneficiary: &signer,
+    ) acquires TestMintCap {
+        setup_test(framework, deployer);
+        let ben_addr = signer::address_of(beneficiary);
+
+        let _ = mint_and_register(t1, 0x01, ben_addr);
+        let _ = mint_and_register(t2, 0x02, ben_addr);
+        let _ = mint_and_register(t3, 0x03, ben_addr);
+        let _ = mint_and_register(t4, 0x04, ben_addr);
+        let _ = mint_and_register(t5, 0x05, ben_addr);
+
+        // N=5 clears the count lockout. Advance past the time gate too so
+        // the 6th NFT's mint doesn't re-trigger anything.
+        advance_time(framework, BOOTSTRAP_GRACE_SECS + 1);
+        assert!(!exits::is_bootstrap_locked(), 1400);
+
+        let nft6 = mint_and_register(t6, 0x06, ben_addr);
+        // 6th NFT minted "now" -- tenure_secs == 0 -> decay == 0 ->
+        // nominal_raw_no_cap would be mint_fee = 1000 SUPRA, but the rev5
+        // cap pins it at max_refund = 950 SUPRA.
+
+        let t6_addr = signer::address_of(t6);
+        let sponsor_before = coin::balance<SupraCoin>(t6_addr);
+
+        exits::request_burn_pair(beneficiary, nft6);
+        exits::execute_burn_pair(t6, nft6);
+
+        let actual = coin::balance<SupraCoin>(t6_addr) - sponsor_before;
+        // Exact cap: 1000 * 9500 / 10_000 = 950 SUPRA = 95_000_000_000 raw.
+        assert!(actual == 95_000_000_000, 1401);
+        // Sponsor (= t6 addr in self-funded test) lost exactly 50 SUPRA.
+        // (Trustee paid MINT_FEE = 1000, sponsor received 950, net -50.
+        //  In this test both are the same address so the net is -50.)
+        // pro_rata at this point = (6 * MINT_FEE) / 6 = MINT_FEE = 1000,
+        // which is > max_refund so the cap binds, not the pro_rata.
+        assert!(pool_config::get_live_nft_count() == 5, 1402);
     }
 }

@@ -46,6 +46,7 @@ module deadmkt::ops_treasury {
     const E_AUTOMATION_OWNER_FUNDED: u64 = 7;  // owner balance >= threshold, no top-up needed
     const E_ADMIN_BURNED: u64 = 8;             // post-keyburn: admin field is sentinel, updates blocked
     const E_ZERO_ADDRESS: u64 = 9;
+    const E_MAX_REFUND_BPS_OUT_OF_RANGE: u64 = 10;  // max_refund_bps must be <= 10_000
 
     // ================================================================
     // Constants
@@ -61,6 +62,13 @@ module deadmkt::ops_treasury {
     const DEFAULT_DECAY_PER_PERIOD: u64      = 5_000_000_000;       // 50 SUPRA
     const DEFAULT_DECAY_PERIOD_SECS: u64     = 2_592_000;           // 30 days
     const DEFAULT_LOW_BALANCE_THRESHOLD: u64 = 1_728_000_000_000;   // 17,280 SUPRA (60 days runway)
+    /// Maximum refund as basis points of mint_fee. 9500 = 95.00% -> max refund
+    /// at day 0 is mint_fee * 9500 / 10_000 (= 950 SUPRA at the default
+    /// mint_fee). Creates a 5% flip-disincentive: a member who mints and
+    /// burns at any tenure (including day 0) cannot recover the full
+    /// mint_fee. Combined with the existing 50 SUPRA / 30 days decay,
+    /// the curve is now `max(0, max_refund - decay)` starting at 950.
+    const DEFAULT_MAX_REFUND_BPS: u64 = 9_500;
 
     /// Automation owner top-up constants (hard-coded -- not tunable)
     const AUTOMATION_OWNER_TOP_UP_AMOUNT: u64 = 1_000_000_000_000;  // 10,000 SUPRA
@@ -94,6 +102,11 @@ module deadmkt::ops_treasury {
         decay_period_secs: u64,
         automation_owner_address: address,
         low_balance_threshold: u64,
+        /// Max refund as basis points of mint_fee (e.g., 9500 = 95.00%).
+        /// Caps the burn-exit refund formula's starting value at day 0
+        /// so a flip costs at least (10000 - max_refund_bps) / 10000 of
+        /// mint_fee. Default 9500. Tunable pre-keyburn.
+        max_refund_bps: u64,
         admin: address,
     }
 
@@ -152,6 +165,7 @@ module deadmkt::ops_treasury {
         decay_period_secs: u64,
         automation_owner_address: address,
         low_balance_threshold: u64,
+        max_refund_bps: u64,
     }
 
     #[event]
@@ -196,6 +210,7 @@ module deadmkt::ops_treasury {
             // registering automation tasks from the chosen EOA.
             automation_owner_address: deployer_addr,
             low_balance_threshold: DEFAULT_LOW_BALANCE_THRESHOLD,
+            max_refund_bps: DEFAULT_MAX_REFUND_BPS,
             admin: deployer_addr,
         });
     }
@@ -339,6 +354,7 @@ module deadmkt::ops_treasury {
         decay_period_secs: u64,
         automation_owner_address: address,
         low_balance_threshold: u64,
+        max_refund_bps: u64,
     ) acquires OpsTreasuryConfig {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global_mut<OpsTreasuryConfig>(@deadmkt);
@@ -346,6 +362,9 @@ module deadmkt::ops_treasury {
         assert!(config.admin != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(config.admin == admin_addr, error::permission_denied(E_NOT_ADMIN));
         assert!(automation_owner_address != @0x0, error::invalid_argument(E_ZERO_ADDRESS));
+        // Sanity check: max_refund_bps cannot exceed 100% (10,000 bps).
+        // We don't enforce a floor (admin can set 0 for a "full burn fee").
+        assert!(max_refund_bps <= 10_000, error::invalid_argument(E_MAX_REFUND_BPS_OUT_OF_RANGE));
 
         config.mint_fee = mint_fee;
         config.dvrf_top_up_amount = dvrf_top_up_amount;
@@ -354,6 +373,7 @@ module deadmkt::ops_treasury {
         config.decay_period_secs = decay_period_secs;
         config.automation_owner_address = automation_owner_address;
         config.low_balance_threshold = low_balance_threshold;
+        config.max_refund_bps = max_refund_bps;
 
         event::emit(OpsTreasuryConfigUpdated {
             mint_fee,
@@ -363,6 +383,7 @@ module deadmkt::ops_treasury {
             decay_period_secs,
             automation_owner_address,
             low_balance_threshold,
+            max_refund_bps,
         });
     }
 
@@ -433,6 +454,15 @@ module deadmkt::ops_treasury {
     #[view]
     public fun get_low_balance_threshold(): u64 acquires OpsTreasuryConfig {
         borrow_global<OpsTreasuryConfig>(@deadmkt).low_balance_threshold
+    }
+
+    #[view]
+    /// Basis-points cap on burn-exit refunds. AOE5 rev5 constant.
+    /// Refund formula (N>=2 branch): max_refund = mint_fee * bps / 10_000,
+    /// nominal = max(0, max_refund - decay). Default 9500 (95%).
+    /// Last-NFT carve-out is uncapped (drains residual).
+    public fun get_max_refund_bps(): u64 acquires OpsTreasuryConfig {
+        borrow_global<OpsTreasuryConfig>(@deadmkt).max_refund_bps
     }
 
     #[view]

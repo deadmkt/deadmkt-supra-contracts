@@ -12,11 +12,20 @@
 ///   if N_active < 5 AND now < cohort_started_at + 86_400:
 ///     abort E_BOOTSTRAP_LOCKOUT
 ///   if N_active_before_burn == 1:
-///     refund = treasury_balance              // last-NFT carve-out
+///     refund = treasury_balance              // last-NFT carve-out (uncapped)
 ///   else:
-///     nominal  = max(0, mint_fee - tenure_secs * decay_per_period / decay_period_secs)
-///     pro_rata = treasury_balance / N_active_before_burn
-///     refund   = min(nominal, pro_rata)
+///     max_refund = mint_fee * max_refund_bps / 10_000      // rev5: AOE5 cap
+///     decay      = tenure_secs * decay_per_period / decay_period_secs
+///     nominal    = max(0, max_refund - decay)
+///     pro_rata   = treasury_balance / N_active_before_burn
+///     refund     = min(nominal, pro_rata)
+///
+/// rev5 (2026-NN-NN): refund cap. nominal starts at max_refund (default
+/// 95% of mint_fee = 950 SUPRA at default mint_fee) instead of mint_fee,
+/// then decays. A day-0 mint-and-burn costs (1 - max_refund_bps/10_000)
+/// of mint_fee (= 50 SUPRA at defaults). Flips are unprofitable at any
+/// tenure. Last-NFT carve-out remains uncapped so wind-down still drains
+/// cleanly.
 ///
 /// Two payout destinations:
 ///   - Mint-fee refund (from ops_treasury)    -> sponsor
@@ -212,14 +221,17 @@ module deadmkt::exits {
         let mint_fee = ops_treasury::get_mint_fee();
         let decay_per_period = ops_treasury::get_decay_per_period();
         let decay_period_secs = ops_treasury::get_decay_period_secs();
+        let max_refund_bps = ops_treasury::get_max_refund_bps();
 
         let mint_ts = nft::get_mint_timestamp(nft_id);
         let tenure_secs = if (now > mint_ts) { now - mint_ts } else { 0 };
         let total_decay = (tenure_secs * decay_per_period) / decay_period_secs;
-        let nominal = if (total_decay >= mint_fee) { 0 } else { mint_fee - total_decay };
+        // rev5: cap starts at max_refund (= mint_fee * bps / 10_000), not mint_fee.
+        let max_refund = (mint_fee * max_refund_bps) / 10_000;
+        let nominal = if (total_decay >= max_refund) { 0 } else { max_refund - total_decay };
 
         let refund = if (is_last_nft) {
-            treasury_before
+            treasury_before     // last-NFT carve-out uncapped, drains residual
         } else {
             let pro_rata = treasury_before / n_before;
             if (nominal < pro_rata) { nominal } else { pro_rata }
@@ -289,11 +301,13 @@ module deadmkt::exits {
         let mint_fee = ops_treasury::get_mint_fee();
         let decay_per_period = ops_treasury::get_decay_per_period();
         let decay_period_secs = ops_treasury::get_decay_period_secs();
+        let max_refund_bps = ops_treasury::get_max_refund_bps();
 
         let mint_ts = nft::get_mint_timestamp(nft_id);
         let tenure_secs = if (now > mint_ts) { now - mint_ts } else { 0 };
         let total_decay = (tenure_secs * decay_per_period) / decay_period_secs;
-        let nominal = if (total_decay >= mint_fee) { 0 } else { mint_fee - total_decay };
+        let max_refund = (mint_fee * max_refund_bps) / 10_000;
+        let nominal = if (total_decay >= max_refund) { 0 } else { max_refund - total_decay };
 
         let pro_rata = treasury / n_before;
         if (nominal < pro_rata) { nominal } else { pro_rata }
