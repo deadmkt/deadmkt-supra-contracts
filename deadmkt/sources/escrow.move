@@ -44,6 +44,7 @@ module deadmkt::escrow {
 
     friend deadmkt::settlement;
     friend deadmkt::tokens;
+    friend deadmkt::exits;
 
     // ================================================================
     // Error codes
@@ -455,6 +456,73 @@ module deadmkt::escrow {
             nft_id,
             trustee: trustee_addr,
             beneficiary: beneficiary_addr,
+            timestamp: now,
+        });
+    }
+
+    /// Compute the maximum equal EMM/KAY/TEE triple available in nft_id's
+    /// escrow, with no caller authorisation. Used by tokens::burn_to_supra_for_exit
+    /// (called only from the exits orchestrator). Returns (trustee_addr, min_triple).
+    /// If no Escrow exists at the trustee address, returns (trustee_addr, 0).
+    public(friend) fun compute_min_triple_for_exit(nft_id: u64): (address, u64) acquires Escrow {
+        let trustee_addr = get_trustee_addr(nft_id);
+        if (!exists<Escrow>(trustee_addr)) {
+            return (trustee_addr, 0)
+        };
+        let escrow = borrow_global<Escrow>(trustee_addr);
+        let len = vector::length(&escrow.known_tokens);
+        if (len == 0) {
+            return (trustee_addr, 0)
+        };
+        let min_balance: u64 = 0xFFFFFFFFFFFFFFFF;
+        let i = 0;
+        while (i < len) {
+            let token_addr = *vector::borrow(&escrow.known_tokens, i);
+            let bal = if (table::contains(&escrow.balances, token_addr)) {
+                *table::borrow(&escrow.balances, token_addr)
+            } else { 0 };
+            if (bal < min_balance) { min_balance = bal; };
+            i = i + 1;
+        };
+        (trustee_addr, min_balance)
+    }
+
+    /// Caller-less variant of deregister_trader used by exits::execute_burn_pair.
+    /// The orchestrator has already authorised this call (trustee path or
+    /// is_active==false fallback) and has already drained escrow + token state
+    /// via tokens::burn_to_supra_for_exit. This fn cleans up the escrow's
+    /// WithdrawalConfig + heartbeat + R51 dereg flag.
+    ///
+    /// Single decrement site: pool_config::live_nft_count drops here, via
+    /// remove_heartbeat. exits.move does NOT call decrement_live_nft_count
+    /// separately.
+    public(friend) fun deregister_for_exit(nft_id: u64) acquires WithdrawalConfig {
+        let trustee_addr = get_trustee_addr(nft_id);
+        let now = timestamp::now_seconds();
+
+        // If WithdrawalConfig was already torn down (rare race), nothing to do
+        // here -- the burn-exit flow is still progressable.
+        if (exists<WithdrawalConfig>(trustee_addr)) {
+            let WithdrawalConfig {
+                nft_id: _,
+                holding_period_days: _,
+                rushed_withdrawal_enabled: _,
+                holding_period_started: _,
+                holding_period_start_time: _,
+                holding_period_trigger: _,
+                pending_rushed: _,
+            } = move_from<WithdrawalConfig>(trustee_addr);
+        };
+
+        // Same removal sequence as deregister_trader: heartbeat (decrements
+        // live_nft_count if still present) then R51 timestamp.
+        pool_config::remove_heartbeat(nft_id);
+        nft::record_deregistration(nft_id);
+
+        event::emit(TraderDeregistered {
+            nft_id,
+            trustee: trustee_addr,
+            beneficiary: nft::get_beneficiary(nft_id),
             timestamp: now,
         });
     }

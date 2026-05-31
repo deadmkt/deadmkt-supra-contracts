@@ -26,6 +26,7 @@ module deadmkt::pool_config {
 
     friend deadmkt::escrow;
     friend deadmkt::settlement;
+    friend deadmkt::exits;
 
     // ================================================================
     // Error codes (SPEC-aligned)
