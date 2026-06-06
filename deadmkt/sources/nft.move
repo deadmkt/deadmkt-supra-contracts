@@ -11,7 +11,7 @@
 /// This module is the state + lookup layer; exits.move is the active layer.
 ///
 /// FRIENDS: deadmkt::escrow (record_registration / record_deregistration),
-///          deadmkt::exits  (set_burn_requested / destroy_pair / set_cohort_started)
+///          deadmkt::exits  (set_burn_requested / destroy_pair)
 module deadmkt::nft {
 
     // ================================================================
@@ -48,7 +48,6 @@ module deadmkt::nft {
     const E_ALREADY_HAS_NFT: u64 = 2;
     const E_INSUFFICIENT_FUNDS: u64 = 3;
     const E_NOT_ADMIN: u64 = 6;
-    const E_NOT_BENEFICIARY: u64 = 8;
     const E_NFT_NOT_FOUND: u64 = 9;
     const E_NFT_BURNED: u64 = 10;
     const E_INVALID_NEW_ADMIN: u64 = 11;
@@ -57,7 +56,7 @@ module deadmkt::nft {
     const E_PENDING_TRANSFER_EXISTS: u64 = 14;
     const E_BURN_COOLDOWN: u64 = 15;            // R51: burn_cooldown_seconds not elapsed since deregistration
     const E_INVALID_SPONSOR: u64 = 17;          // sponsor == @0x0 not allowed
-    const E_BURN_NOT_REQUESTED: u64 = 18;       // set_burn_requested called twice / destroy without request
+    const E_BURN_ALREADY_REQUESTED: u64 = 18;   // set_burn_requested called twice
 
     // ================================================================
     // Constants
@@ -394,7 +393,7 @@ module deadmkt::nft {
         let registry = borrow_global_mut<NFTRegistry>(@deadmkt);
         assert!(
             !table::contains(&registry.burn_requested_at, nft_id),
-            error::invalid_state(E_BURN_NOT_REQUESTED)
+            error::invalid_state(E_BURN_ALREADY_REQUESTED)
         );
         table::add(&mut registry.burn_requested_at, nft_id, batch);
     }
@@ -430,16 +429,6 @@ module deadmkt::nft {
         if (table::contains(&registry.burn_requested_at, nft_id)) {
             table::remove(&mut registry.burn_requested_at, nft_id);
         };
-    }
-
-    /// Set cohort_started_at to `timestamp`. Called by exits.move when, in
-    /// some flow, the cohort marker needs to be repositioned. Currently
-    /// reserved for future use -- mint_pair handles the 0 -> 1 transition
-    /// itself, but exposing this lets exits.move be the single source of
-    /// truth for cohort policy.
-    public(friend) fun set_cohort_started(timestamp: u64) acquires NFTRegistry {
-        let registry = borrow_global_mut<NFTRegistry>(@deadmkt);
-        registry.cohort_started_at = timestamp;
     }
 
     // ================================================================

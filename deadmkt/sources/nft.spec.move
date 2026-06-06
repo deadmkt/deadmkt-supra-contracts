@@ -123,7 +123,7 @@ spec deadmkt::nft {
     spec set_burn_requested(nft_id: u64, batch: u64) {
         aborts_if !exists<NFTRegistry>(@deadmkt);
         aborts_if table::spec_contains(global<NFTRegistry>(@deadmkt).burn_requested_at, nft_id)
-            with std::error::invalid_state(E_BURN_NOT_REQUESTED);
+            with std::error::invalid_state(E_BURN_ALREADY_REQUESTED);
         ensures table::spec_contains(global<NFTRegistry>(@deadmkt).burn_requested_at, nft_id);
     }
 
@@ -135,11 +135,6 @@ spec deadmkt::nft {
         aborts_if table::spec_contains(global<NFTRegistry>(@deadmkt).burned, nft_id)
             with std::error::invalid_state(E_NFT_BURNED);
         ensures table::spec_contains(global<NFTRegistry>(@deadmkt).burned, nft_id);
-    }
-
-    spec set_cohort_started(timestamp: u64) {
-        aborts_if !exists<NFTRegistry>(@deadmkt);
-        ensures global<NFTRegistry>(@deadmkt).cohort_started_at == timestamp;
     }
 
     // ================================================================

@@ -313,8 +313,8 @@ module deadmkt::tokens {
         amount_each: u64,
         supra_returned: u64,
         timestamp: u64,
-        /// C-NO-PT-WD: 0=burn_from_escrow, 1=burn_to_beneficiary,
-        /// 2=rushed_withdrawal, 3=claim_all. See BURN_REASON_* consts.
+        // 0=from_escrow, 1=to_beneficiary, 2=rushed_withdrawal,
+        // 3=claim_all, 4=burn_exit. See BURN_REASON_* consts.
         reason: u8,
     }
 

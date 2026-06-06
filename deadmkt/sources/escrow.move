@@ -460,19 +460,14 @@ module deadmkt::escrow {
         });
     }
 
-    /// Compute the maximum equal EMM/KAY/TEE triple available in nft_id's
-    /// escrow, with no caller authorisation. Used by tokens::burn_to_supra_for_exit
-    /// (called only from the exits orchestrator). Returns (trustee_addr, min_triple).
-    /// If no Escrow exists at the trustee address, returns (trustee_addr, 0).
-    public(friend) fun compute_min_triple_for_exit(nft_id: u64): (address, u64) acquires Escrow {
-        let trustee_addr = get_trustee_addr(nft_id);
-        if (!exists<Escrow>(trustee_addr)) {
-            return (trustee_addr, 0)
-        };
-        let escrow = borrow_global<Escrow>(trustee_addr);
+    // Minimum EMM/KAY/TEE balance across all known tokens in `escrow` -- i.e.
+    // the largest equal triple that can be burned. Returns 0 when no tokens
+    // are known. Shared by compute_min_triple_for_exit + the two authorize_*
+    // exit paths, which all enforce the equal-triple invariant identically.
+    fun min_triple(escrow: &Escrow): u64 {
         let len = vector::length(&escrow.known_tokens);
         if (len == 0) {
-            return (trustee_addr, 0)
+            return 0
         };
         let min_balance: u64 = 0xFFFFFFFFFFFFFFFF;
         let i = 0;
@@ -484,7 +479,20 @@ module deadmkt::escrow {
             if (bal < min_balance) { min_balance = bal; };
             i = i + 1;
         };
-        (trustee_addr, min_balance)
+        min_balance
+    }
+
+    /// Compute the maximum equal EMM/KAY/TEE triple available in nft_id's
+    /// escrow, with no caller authorisation. Used by tokens::burn_to_supra_for_exit
+    /// (called only from the exits orchestrator). Returns (trustee_addr, min_triple).
+    /// If no Escrow exists at the trustee address, returns (trustee_addr, 0).
+    public(friend) fun compute_min_triple_for_exit(nft_id: u64): (address, u64) acquires Escrow {
+        let trustee_addr = get_trustee_addr(nft_id);
+        if (!exists<Escrow>(trustee_addr)) {
+            return (trustee_addr, 0)
+        };
+        let escrow = borrow_global<Escrow>(trustee_addr);
+        (trustee_addr, min_triple(escrow))
     }
 
     /// Caller-less variant of deregister_trader used by exits::execute_burn_pair.
@@ -780,18 +788,7 @@ module deadmkt::escrow {
         assert!(expired, error::permission_denied(E_HOLDING_PERIOD_NOT_EXPIRED));
 
         // Compute min balance across all known tokens (max burnable triples)
-        let len = vector::length(&escrow.known_tokens);
-        let min_balance: u64 = 0xFFFFFFFFFFFFFFFF;
-        let i = 0;
-        while (i < len) {
-            let token_addr = *vector::borrow(&escrow.known_tokens, i);
-            let bal = if (table::contains(&escrow.balances, token_addr)) {
-                *table::borrow(&escrow.balances, token_addr)
-            } else { 0 };
-            if (bal < min_balance) { min_balance = bal; };
-            i = i + 1;
-        };
-        if (len == 0) { min_balance = 0; };
+        let min_balance = min_triple(escrow);
 
         // Reset config
         config.holding_period_started = false;
@@ -842,18 +839,7 @@ module deadmkt::escrow {
 
         // Compute min balance (equal triples)
         let escrow = borrow_global<Escrow>(trustee_addr);
-        let len = vector::length(&escrow.known_tokens);
-        let min_balance: u64 = 0xFFFFFFFFFFFFFFFF;
-        let i = 0;
-        while (i < len) {
-            let token_addr = *vector::borrow(&escrow.known_tokens, i);
-            let bal = if (table::contains(&escrow.balances, token_addr)) {
-                *table::borrow(&escrow.balances, token_addr)
-            } else { 0 };
-            if (bal < min_balance) { min_balance = bal; };
-            i = i + 1;
-        };
-        if (len == 0) { min_balance = 0; };
+        let min_balance = min_triple(escrow);
 
         // Clear pending
         config.pending_rushed = option::none();
