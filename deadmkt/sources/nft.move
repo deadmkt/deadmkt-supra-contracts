@@ -10,7 +10,7 @@
 /// last-NFT carve-out are implemented in exits.move (the burn orchestrator).
 /// This module is the state + lookup layer; exits.move is the active layer.
 ///
-/// FRIENDS: deadmkt::escrow (record_registration / record_deregistration),
+/// FRIENDS: deadmkt::escrow (record_deregistration),
 ///          deadmkt::exits  (set_burn_requested / destroy_pair)
 module deadmkt::nft {
 
@@ -79,7 +79,6 @@ module deadmkt::nft {
         beneficiary_nfts: Table<u64, address>,    // nft_id -> BeneficiaryNFT object address
         burned: Table<u64, bool>,                 // nft_id -> true if burned
         deregistered_at: Table<u64, u64>,         // R51: nft_id -> timestamp of last deregister_trader
-        active_escrows: Table<u64, bool>,         // R58: nft_id -> true if escrow registered (set by escrow)
         sponsors: Table<u64, address>,            // nft_id -> sponsor address (immutable post-mint)
         burn_requested_at: Table<u64, u64>,       // nft_id -> batch number; membership == burn requested
         cohort_started_at: u64,                   // timestamp of last N: 0 -> 1 transition (bootstrap lockout source)
@@ -168,7 +167,6 @@ module deadmkt::nft {
             beneficiary_nfts: table::new(),
             burned: table::new(),
             deregistered_at: table::new(),
-            active_escrows: table::new(),
             sponsors: table::new(),
             burn_requested_at: table::new(),
             cohort_started_at: 0,           // set on first 0 -> 1 mint
@@ -435,17 +433,9 @@ module deadmkt::nft {
     // Friend functions -- called by escrow
     // ================================================================
 
-    /// R58: Called by escrow::register_trader().
-    /// Marks nft_id as having an active escrow registration.
-    public(friend) fun record_registration(nft_id: u64) acquires NFTRegistry {
-        let registry = borrow_global_mut<NFTRegistry>(@deadmkt);
-        if (!table::contains(&registry.active_escrows, nft_id)) {
-            table::add(&mut registry.active_escrows, nft_id, true);
-        };
-    }
-
     /// R51: Called by escrow::deregister_trader().
-    /// Records deregistration timestamp (burn cooldown) and clears active escrow flag (R58).
+    /// Records the deregistration timestamp (burn cooldown). R58 fund-safety is
+    /// absorbed by call ordering in exits::execute_burn_pair, not a flag here.
     public(friend) fun record_deregistration(nft_id: u64) acquires NFTRegistry {
         let registry = borrow_global_mut<NFTRegistry>(@deadmkt);
         let now = timestamp::now_seconds();
@@ -454,9 +444,6 @@ module deadmkt::nft {
             *entry = now;
         } else {
             table::add(&mut registry.deregistered_at, nft_id, now);
-        };
-        if (table::contains(&registry.active_escrows, nft_id)) {
-            table::remove(&mut registry.active_escrows, nft_id);
         };
     }
 

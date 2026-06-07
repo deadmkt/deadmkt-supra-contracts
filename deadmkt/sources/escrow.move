@@ -10,7 +10,7 @@
 ///
 /// FRIENDS: deadmkt::settlement (calls transfer_between)
 /// CALLS:   deadmkt::pool_config (record_heartbeat, remove_heartbeat)
-///          deadmkt::nft (record_registration + record_deregistration -- friend)
+///          deadmkt::nft (record_deregistration -- friend)
 /// READS:   deadmkt::nft (is_trustee, get_trustee_address, get_beneficiary)
 ///          pool_config (is_blocked, is_enforcement_active -- R50/R52)
 ///
@@ -403,9 +403,6 @@ module deadmkt::escrow {
         // NOTE: Does NOT call record_heartbeat or increment_live_nft_count.
         // Node is not counted in pool sizing until its first heartbeat
         // (which requires escrowed capital). See HEARTBEAT_SCOPE.md.
-
-        // R58: Record active escrow in NFT registry (burn_pair guard)
-        nft::record_registration(nft_id);
 
         event::emit(TraderRegistered {
             nft_id,

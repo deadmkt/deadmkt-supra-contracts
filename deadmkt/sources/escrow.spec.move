@@ -37,7 +37,8 @@ spec deadmkt::escrow {
     // WithdrawalConfig is the authority for is_registered().
     // If Escrow already exists (ghost from prior deregistration --
     // Table has no drop in Supra), it is reused and fields reset.
-    // Calls nft::record_registration(nft_id) for R58 burn_pair guard.
+    // (R58 fund-safety is absorbed by exits::execute_burn_pair call ordering;
+    // there is no active_escrows registration step.)
     //
     // NOTE: Does NOT call record_heartbeat or increment_live_nft_count.
     // Node is not counted in pool sizing until its first heartbeat
@@ -77,8 +78,7 @@ spec deadmkt::escrow {
     //
     // Caller must be current beneficiary of the NFT pair.
     // All balances must be zero. No pending rushed withdrawal.
-    // Calls nft::record_deregistration(nft_id) for R51 burn cooldown
-    // and R58 active_escrows clear.
+    // Calls nft::record_deregistration(nft_id) for the R51 burn cooldown.
     //
     // Calls pool_config::remove_heartbeat(nft_id) instead of
     // decrement_live_nft_count. remove_heartbeat decrements count
@@ -304,7 +304,7 @@ spec deadmkt::escrow {
     // has_escrow returns true if Escrow resource exists at addr.
     // Public view. R58 fund-safety is absorbed by call ordering in
     // nft::destroy_pair (the caller first runs tokens::burn_to_supra_for_exit +
-    // escrow::deregister_for_exit), NOT by any active_escrows lookup.
+    // escrow::deregister_for_exit), with no separate fund-safety table.
     spec has_escrow(addr: address): bool {
         ensures result == exists<Escrow>(addr);
     }

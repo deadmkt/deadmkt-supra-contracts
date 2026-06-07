@@ -106,13 +106,8 @@ spec deadmkt::nft {
     // Friend functions -- escrow
     // ================================================================
 
-    spec record_registration(nft_id: u64) {
-        aborts_if !exists<NFTRegistry>(@deadmkt);
-    }
-
     spec record_deregistration(nft_id: u64) {
         aborts_if !exists<NFTRegistry>(@deadmkt);
-        ensures !table::spec_contains(global<NFTRegistry>(@deadmkt).active_escrows, nft_id);
     }
 
     // ================================================================
