@@ -1433,4 +1433,21 @@ module deadmkt::pool_config {
             1,              // commit_count
         );
     }
+
+    #[test_only]
+    /// Test helper: directly set num_pools + live_nft_count to exercise the
+    /// split/merge sizing logic without choreographing hundreds of heartbeats.
+    /// (The cancel_pool_adjustment tests note this was the missing primitive.)
+    public fun set_pool_state_for_test(num_pools: u64, live_nft_count: u64) acquires PoolConfig {
+        let pool = borrow_global_mut<PoolConfig>(@deadmkt);
+        pool.num_pools = num_pools;
+        pool.live_nft_count = live_nft_count;
+    }
+
+    #[test_only]
+    /// Test helper: exercise the live_nft_count underflow guard on the
+    /// deregister/decrement path (E_LIVE_COUNT_UNDERFLOW).
+    public fun decrement_live_nft_count_for_test() acquires PoolConfig {
+        decrement_live_nft_count()
+    }
 }

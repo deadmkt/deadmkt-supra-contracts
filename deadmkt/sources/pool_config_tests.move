@@ -1026,4 +1026,133 @@ module deadmkt::pool_config_tests {
         setup_test(framework, deployer);
         pool_config::update_min_trade_quantity(rando, 100000);
     }
+
+    // ================================================================
+    // PC-1: Heartbeat sweep/reap + split + merge + underflow guard
+    //
+    // Closes the coverage gap flagged by the 2026-06-07 treatment recon:
+    // the prior auto_adjust tests all ran on an empty registry, so the
+    // sweep/reap engine, split/merge apply path, and the E_LIVE_COUNT_UNDERFLOW
+    // guard (which first ships with DMKT13) had zero coverage. Uses small test
+    // sizing via update_pool_sizing + the new set_pool_state_for_test primitive.
+    // ================================================================
+
+    // PC1-1: sweep reaps dead heartbeats and decrements live_nft_count
+    #[test(framework = @0x1, deployer = @deadmkt)]
+    fun test_pc1_sweep_reaps_dead(framework: &signer, deployer: &signer) {
+        setup_test(framework, deployer);
+        pool_config::update_heartbeat_timeout(deployer, 20); // interval=10 -> min 20
+
+        pool_config::record_heartbeat_for_test(1);
+        pool_config::record_heartbeat_for_test(2);
+        pool_config::record_heartbeat_for_test(3);
+        assert!(pool_config::get_live_nft_count() == 3, 11000);
+        assert!(pool_config::get_active_heartbeat_count() == 3, 11001);
+
+        // Advance to batch 21 (> last(0) + timeout(20)); first call has +1 fencepost
+        advance_blocks(framework, 421);
+        assert!(pool_config::get_current_batch_id() == 21, 11002);
+
+        pool_config::auto_adjust_pools();
+
+        assert!(pool_config::get_active_heartbeat_count() == 0, 11003);
+        assert!(pool_config::get_live_nft_count() == 0, 11004);
+        assert!(pool_config::get_num_pools() == 1, 11005);
+    }
+
+    // PC1-2: sweep_batch_size caps reaps per call; next call resumes
+    #[test(framework = @0x1, deployer = @deadmkt)]
+    fun test_pc1_sweep_batch_size_caps(framework: &signer, deployer: &signer) {
+        setup_test(framework, deployer);
+        pool_config::update_heartbeat_timeout(deployer, 20);
+        pool_config::update_sweep_batch_size(deployer, 2);
+
+        pool_config::record_heartbeat_for_test(1);
+        pool_config::record_heartbeat_for_test(2);
+        pool_config::record_heartbeat_for_test(3);
+
+        advance_blocks(framework, 421); // batch 21 -> all 3 dead
+
+        // First sweep: only 2 of 3 reaped (batch size cap)
+        pool_config::auto_adjust_pools();
+        assert!(pool_config::get_active_heartbeat_count() == 1, 11100);
+        assert!(pool_config::get_live_nft_count() == 1, 11101);
+
+        // Second sweep: the last one reaped
+        pool_config::auto_adjust_pools();
+        assert!(pool_config::get_active_heartbeat_count() == 0, 11102);
+        assert!(pool_config::get_live_nft_count() == 0, 11103);
+    }
+
+    // PC1-3: split queues an adjustment and applies it at the effective batch
+    #[test(framework = @0x1, deployer = @deadmkt)]
+    fun test_pc1_split_queues_and_applies(framework: &signer, deployer: &signer) {
+        setup_test(framework, deployer);
+        // small sizing: target=4, split=5, merge=2, cooldown=2
+        pool_config::update_pool_sizing(deployer, 4, 5, 2, 2);
+        // 1 pool, 6 live -> avg 6 > split 5 -> target round((6+2)/4)=2
+        pool_config::set_pool_state_for_test(1, 6);
+
+        advance_blocks(framework, 41); // batch 2 (>= cooldown)
+        assert!(pool_config::get_current_batch_id() == 2, 11200);
+
+        pool_config::auto_adjust_pools();
+        let (has, new_num, eff, _snap) = pool_config::get_pending_pool_adjustment();
+        assert!(has == true, 11201);
+        assert!(new_num == 2, 11202);
+        assert!(eff == 4, 11203);
+
+        // Advance to effective batch 4 and apply
+        advance_blocks(framework, 40); // batch 4
+        pool_config::auto_adjust_pools();
+        assert!(pool_config::get_num_pools() == 2, 11204);
+        let (has2, _, _, _) = pool_config::get_pending_pool_adjustment();
+        assert!(has2 == false, 11205);
+    }
+
+    // PC1-4: merge queues an adjustment (num>1, avg<merge) and applies it
+    #[test(framework = @0x1, deployer = @deadmkt)]
+    fun test_pc1_merge_queues_and_applies(framework: &signer, deployer: &signer) {
+        setup_test(framework, deployer);
+        pool_config::update_pool_sizing(deployer, 4, 5, 2, 2);
+        // 2 pools, 2 live -> avg 1 < merge 2, num>1 -> target round((2+2)/4)=1
+        pool_config::set_pool_state_for_test(2, 2);
+
+        advance_blocks(framework, 41); // batch 2
+        pool_config::auto_adjust_pools();
+        let (has, new_num, _eff, _snap) = pool_config::get_pending_pool_adjustment();
+        assert!(has == true, 11300);
+        assert!(new_num == 1, 11301);
+
+        advance_blocks(framework, 40); // batch 4
+        pool_config::auto_adjust_pools();
+        assert!(pool_config::get_num_pools() == 1, 11302);
+    }
+
+    // PC1-5: sweep underflow guard -- dead_count > live_nft_count aborts
+    // (the E_LIVE_COUNT_UNDERFLOW guard added at the sweep site for DMKT13)
+    #[test(framework = @0x1, deployer = @deadmkt)]
+    #[expected_failure(abort_code = 196630, location = deadmkt::pool_config)] // invalid_state(22)
+    fun test_pc1_sweep_underflow_guard(framework: &signer, deployer: &signer) {
+        setup_test(framework, deployer);
+        pool_config::update_heartbeat_timeout(deployer, 20);
+
+        pool_config::record_heartbeat_for_test(1);
+        pool_config::record_heartbeat_for_test(2);
+        pool_config::record_heartbeat_for_test(3);
+        // Force live_nft_count below the soon-to-be-dead count (invariant stress)
+        pool_config::set_pool_state_for_test(1, 1);
+
+        advance_blocks(framework, 421); // batch 21 -> dead_count(3) > live(1)
+        pool_config::auto_adjust_pools(); // aborts E_LIVE_COUNT_UNDERFLOW
+    }
+
+    // PC1-6: decrement underflow guard -- decrement at 0 aborts
+    #[test(framework = @0x1, deployer = @deadmkt)]
+    #[expected_failure(abort_code = 196630, location = deadmkt::pool_config)] // invalid_state(22)
+    fun test_pc1_decrement_underflow_guard(framework: &signer, deployer: &signer) {
+        setup_test(framework, deployer);
+        // live_nft_count == 0 at init
+        pool_config::decrement_live_nft_count_for_test();
+    }
 }
