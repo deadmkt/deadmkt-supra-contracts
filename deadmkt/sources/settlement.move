@@ -82,6 +82,7 @@ module deadmkt::settlement {
 
     /// Price precision: 8 decimal places (100_000_000)
     const PRICE_DECIMALS: u128 = 100000000;
+    const U64_MAX: u128 = 18446744073709551615;  // overflow guard: largest u64 value
 
     // ================================================================
     // Resources -- module level (stored at @deadmkt)
@@ -502,7 +503,7 @@ module deadmkt::settlement {
         let quote_amount_128 = ((fill_quantity as u128) * settlement_price_128) / PRICE_DECIMALS;
         assert!(quote_amount_128 > 0, error::invalid_state(E_QUOTE_AMOUNT_ZERO));
         assert!(
-            quote_amount_128 <= (18446744073709551615u128), // u64::MAX
+            quote_amount_128 <= U64_MAX,
             error::invalid_state(E_QUOTE_AMOUNT_OVERFLOW)
         );
         let quote_amount = (quote_amount_128 as u64);

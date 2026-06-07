@@ -53,6 +53,7 @@ module deadmkt::pool_config {
     const E_TIMEOUT_TOO_SHORT: u64 = 19;
     const E_INTERVAL_TOO_HIGH: u64 = 20;
     const E_MIN_TRADE_ZERO: u64 = 21;
+    const E_LIVE_COUNT_UNDERFLOW: u64 = 22;     // invariant guard: live_nft_count underflow / positivity
 
     // ================================================================
     // Constants
@@ -881,7 +882,7 @@ module deadmkt::pool_config {
         // Do not read before the decrement below.
         if (dead_count > 0) {
             let pool = borrow_global_mut<PoolConfig>(@deadmkt);
-            assert!(pool.live_nft_count >= dead_count, 0);
+            assert!(pool.live_nft_count >= dead_count, error::invalid_state(E_LIVE_COUNT_UNDERFLOW));
             pool.live_nft_count = pool.live_nft_count - dead_count;
         };
 
@@ -953,7 +954,7 @@ module deadmkt::pool_config {
 
     public(friend) fun decrement_live_nft_count() acquires PoolConfig {
         let pool = borrow_global_mut<PoolConfig>(@deadmkt);
-        assert!(pool.live_nft_count > 0, 0);
+        assert!(pool.live_nft_count > 0, error::invalid_state(E_LIVE_COUNT_UNDERFLOW));
         pool.live_nft_count = pool.live_nft_count - 1;
     }
 
@@ -998,7 +999,7 @@ module deadmkt::pool_config {
             };
             // Decrement count -- this NFT was still alive in the registry
             let pool = borrow_global_mut<PoolConfig>(@deadmkt);
-            assert!(pool.live_nft_count > 0, 0);
+            assert!(pool.live_nft_count > 0, error::invalid_state(E_LIVE_COUNT_UNDERFLOW));
             pool.live_nft_count = pool.live_nft_count - 1;
         };
         // If not in registry (already reaped), do nothing.

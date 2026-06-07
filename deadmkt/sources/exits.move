@@ -76,6 +76,7 @@ module deadmkt::exits {
 
     /// Bootstrap lockout: minimum N to allow burns during the grace window.
     const BOOTSTRAP_N_THRESHOLD: u64 = 5;
+    const BPS_DENOMINATOR: u64 = 10_000;       // basis-points denominator (100% = 10_000 bps)
 
     /// Bootstrap lockout: grace window in seconds (24 hours).
     const BOOTSTRAP_GRACE_SECS: u64 = 86_400;
@@ -251,7 +252,7 @@ module deadmkt::exits {
         let tenure_secs = if (now > mint_ts) { now - mint_ts } else { 0 };
         let total_decay = (tenure_secs * decay_per_period) / decay_period_secs;
         // rev5: cap starts at max_refund (= mint_fee * bps / 10_000), not mint_fee.
-        let max_refund = (mint_fee * max_refund_bps) / 10_000;
+        let max_refund = (mint_fee * max_refund_bps) / BPS_DENOMINATOR;
         let nominal = if (total_decay >= max_refund) { 0 } else { max_refund - total_decay };
 
         let refund = if (is_last_nft) {
@@ -330,7 +331,7 @@ module deadmkt::exits {
         let mint_ts = nft::get_mint_timestamp(nft_id);
         let tenure_secs = if (now > mint_ts) { now - mint_ts } else { 0 };
         let total_decay = (tenure_secs * decay_per_period) / decay_period_secs;
-        let max_refund = (mint_fee * max_refund_bps) / 10_000;
+        let max_refund = (mint_fee * max_refund_bps) / BPS_DENOMINATOR;
         let nominal = if (total_decay >= max_refund) { 0 } else { max_refund - total_decay };
 
         let pro_rata = treasury / n_before;

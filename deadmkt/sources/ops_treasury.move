@@ -47,6 +47,7 @@ module deadmkt::ops_treasury {
     const E_ADMIN_BURNED: u64 = 8;             // post-keyburn: admin field is sentinel, updates blocked
     const E_ZERO_ADDRESS: u64 = 9;
     const E_MAX_REFUND_BPS_OUT_OF_RANGE: u64 = 10;  // max_refund_bps must be <= 10_000
+    const BPS_DENOMINATOR: u64 = 10_000;            // basis-points denominator (100% = 10_000 bps)
 
     // ================================================================
     // Constants
@@ -364,7 +365,7 @@ module deadmkt::ops_treasury {
         assert!(automation_owner_address != @0x0, error::invalid_argument(E_ZERO_ADDRESS));
         // Sanity check: max_refund_bps cannot exceed 100% (10,000 bps).
         // We don't enforce a floor (admin can set 0 for a "full burn fee").
-        assert!(max_refund_bps <= 10_000, error::invalid_argument(E_MAX_REFUND_BPS_OUT_OF_RANGE));
+        assert!(max_refund_bps <= BPS_DENOMINATOR, error::invalid_argument(E_MAX_REFUND_BPS_OUT_OF_RANGE));
 
         config.mint_fee = mint_fee;
         config.dvrf_top_up_amount = dvrf_top_up_amount;
