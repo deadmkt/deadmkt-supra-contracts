@@ -221,15 +221,6 @@ module deadmkt::escrow {
         timestamp: u64,
     }
 
-    #[event]
-    struct ProfitSweep has drop, store {
-        nft_id: u64,
-        burn_amount_per_token: u64,
-        tokens_swept: vector<address>,
-        trustee: address,
-        timestamp: u64,
-    }
-
     // ================================================================
     // init_module
     // ================================================================

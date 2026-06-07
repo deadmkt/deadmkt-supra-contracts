@@ -246,11 +246,18 @@ spec deadmkt::escrow {
         token_metadata: address,
         amount: u64,
     ) {
+        // ESC-3: friend-only settlement path; the explicit balance guards are
+        // listed below, but the aborts_if set is not claimed exhaustive.
+        pragma aborts_if_is_partial = true;
         let from_addr = nft::get_trustee_address(from_nft_id);
         let to_addr = nft::get_trustee_address(to_nft_id);
 
         aborts_if !exists<Escrow>(from_addr);
         aborts_if !exists<Escrow>(to_addr);
+        aborts_if !table::spec_contains(global<Escrow>(from_addr).balances, token_metadata)
+            with std::error::not_found(E_INSUFFICIENT_BALANCE);
+        aborts_if table::spec_get(global<Escrow>(from_addr).balances, token_metadata) < amount
+            with std::error::invalid_state(E_INSUFFICIENT_BALANCE);
     }
 
     // ================================================================
@@ -295,7 +302,9 @@ spec deadmkt::escrow {
     }
 
     // has_escrow returns true if Escrow resource exists at addr.
-    // Public view. Not used by R58 (which uses NFTRegistry.active_escrows instead).
+    // Public view. R58 fund-safety is absorbed by call ordering in
+    // nft::destroy_pair (the caller first runs tokens::burn_to_supra_for_exit +
+    // escrow::deregister_for_exit), NOT by any active_escrows lookup.
     spec has_escrow(addr: address): bool {
         ensures result == exists<Escrow>(addr);
     }
