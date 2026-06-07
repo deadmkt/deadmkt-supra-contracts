@@ -3,12 +3,14 @@ name = "DeadMKT"
 version = "0.1.11"
 authors = ["DeadMKT"]
 
-# Combined package: settlement layer + tokens module.
-# All 5 modules: pool_config, nft, escrow, settlement, tokens.
-# Single publish — no dependency ordering needed.
+# Combined single package. 7 modules: pool_config, nft, escrow, settlement,
+# tokens, exits, ops_treasury. Single publish -- no dependency ordering needed.
+# `deadmkt` = the DMKT13 reserved resource account (the publish target). The
+# documented publish command passes no --named-addresses override, so this
+# binding IS the deploy address -- keep it in sync with the deploy target.
 
 [addresses]
-deadmkt = "0xBE4D78ECCCE81356EEA0AAE067BA75D38FD8749225DD0C4837F11C349FEDF009"
+deadmkt = "0x7bbf47b7a9d5a94cd9aaccf5039dcd34647e521615db47a1d5b2141ccf00a55f"
 supra_addr = "0x186ba2ba88f4a14ca51f6ce42702c7ebdf6bfcf738d897cc98b986ded6f1219e"
 
 [dependencies.SupraFramework]
