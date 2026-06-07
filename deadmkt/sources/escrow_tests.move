@@ -209,6 +209,22 @@ module deadmkt::escrow_tests {
         nft_id
     }
 
+    // ESC-1: a deposit of a token outside the protocol set is rejected.
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
+    #[expected_failure(abort_code = 65560, location = deadmkt::escrow)]
+    fun test_esc1_deposit_rejects_non_protocol_token(
+        framework: &signer, deployer: &signer,
+        trustee: &signer, beneficiary_acct: &signer,
+    ) acquires TestMintCap, TestTripleMintRefs {
+        let beneficiary_addr = signer::address_of(beneficiary_acct);
+        let _nft_id = setup_registered_triple_trader(framework, deployer, trustee, beneficiary_addr, 100000);
+        // Register the protocol set to exactly the three real test tokens.
+        let (a, b, c) = get_triple_addrs();
+        escrow::set_protocol_tokens_for_test(a, b, c);
+        // A token outside the set aborts E_NOT_PROTOCOL_TOKEN (65560) before any FA transfer.
+        escrow::deposit(trustee, @0xDEAD, 100000);
+    }
+
     fun fund_supra(addr: address, amount: u64) acquires TestMintCap {
         if (!account::exists_at(addr)) {
             account::create_account_for_test(addr);

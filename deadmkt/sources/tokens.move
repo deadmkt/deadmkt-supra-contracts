@@ -481,6 +481,10 @@ module deadmkt::tokens {
             rotation_hour_step: DEFAULT_ROTATION_HOUR_STEP,
             dvrf_enabled: false,
         });
+
+        // ESC-1: hand escrow the canonical EMM/KAY/TEE metadata addresses so its
+        // deposit allow-list keeps known_tokens restricted to the protocol tokens.
+        escrow::register_protocol_tokens(emm_metadata_addr, kay_metadata_addr, tee_metadata_addr);
     }
 
     // ================================================================

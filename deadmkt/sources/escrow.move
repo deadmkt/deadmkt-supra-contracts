@@ -73,6 +73,7 @@ module deadmkt::escrow {
     const E_NFT_BLOCKED: u64 = 21;              // R50: NFT in BlockedRegistry -- register/deposit rejected
     const E_INSUFFICIENT_ESCROW: u64 = 22;      // heartbeat requires at least 1 token in escrow
     const E_INSUFFICIENT_TRIPLE_BALANCE: u64 = 23; // sweep: not enough of every token
+    const E_NOT_PROTOCOL_TOKEN: u64 = 24;          // ESC-1: deposit token is not EMM/KAY/TEE
     const E_ALREADY_ACTIVE: u64 = 24;           // reactivate: node is not inactive
     const E_HOLDING_EXPIRED: u64 = 25;          // reactivate: wind-down holding period ended -- must withdraw
 
@@ -108,6 +109,17 @@ module deadmkt::escrow {
     /// so claim_all can iterate over all possible tokens.
     struct TokenRegistry has key {
         tokens: vector<address>,
+    }
+
+    /// ESC-1: the canonical EMM/KAY/TEE metadata addresses, registered once by
+    /// tokens::init_module (the tokens -> escrow friend direction; escrow cannot
+    /// import tokens -- module cycle). `deposit` rejects any token outside this
+    /// set so `known_tokens` stays a subset of {EMM,KAY,TEE}, which keeps
+    /// min_triple and the deregister empty-check correct. Empty until registered;
+    /// deposit fails open in that window, which only exists pre-init / in
+    /// token-less test setups (production always registers at deploy).
+    struct ProtocolTokenSet has key {
+        metadata: vector<address>,
     }
 
     // ================================================================
@@ -237,6 +249,25 @@ module deadmkt::escrow {
         move_to(deployer, TokenRegistry {
             tokens: vector::empty(),
         });
+
+        move_to(deployer, ProtocolTokenSet {
+            metadata: vector::empty(),
+        });
+    }
+
+    /// ESC-1: called once by tokens::init_module to record the canonical
+    /// EMM/KAY/TEE metadata addresses (tokens -> escrow friend direction).
+    /// Idempotent: rebuilds the set on each call.
+    public(friend) fun register_protocol_tokens(
+        emm: address,
+        kay: address,
+        tee: address,
+    ) acquires ProtocolTokenSet {
+        let set = borrow_global_mut<ProtocolTokenSet>(@deadmkt);
+        set.metadata = vector::empty();
+        vector::push_back(&mut set.metadata, emm);
+        vector::push_back(&mut set.metadata, kay);
+        vector::push_back(&mut set.metadata, tee);
     }
 
     // ================================================================
@@ -536,13 +567,25 @@ module deadmkt::escrow {
         trustee: &signer,
         token_metadata: address,
         amount: u64,
-    ) acquires EscrowVault, Escrow, TokenRegistry {
+    ) acquires EscrowVault, Escrow, TokenRegistry, ProtocolTokenSet {
         let trustee_addr = signer::address_of(trustee);
         let now = timestamp::now_seconds();
 
         assert!(nft::is_trustee(trustee_addr), error::permission_denied(E_NOT_TRUSTEE));
         assert!(exists<WithdrawalConfig>(trustee_addr), error::not_found(E_NOT_REGISTERED));
         assert!(amount > 0, error::invalid_argument(E_ZERO_AMOUNT));
+
+        // ESC-1: reject non-protocol tokens so known_tokens stays {EMM,KAY,TEE}.
+        // Fails open only until tokens::init_module registers the set (deploy-time);
+        // checked before the FA transfer so a bad token aborts cleanly.
+        {
+            let protocol = borrow_global<ProtocolTokenSet>(@deadmkt);
+            assert!(
+                vector::is_empty(&protocol.metadata) ||
+                    vector::contains(&protocol.metadata, &token_metadata),
+                error::invalid_argument(E_NOT_PROTOCOL_TOKEN)
+            );
+        };
 
         // R50: Blocked NFTs cannot receive new deposits
         {
@@ -1121,6 +1164,11 @@ module deadmkt::escrow {
     #[test_only]
     public fun init_for_test(deployer: &signer) {
         init_module(deployer);
+    }
+
+    #[test_only]
+    public fun set_protocol_tokens_for_test(emm: address, kay: address, tee: address) acquires ProtocolTokenSet {
+        register_protocol_tokens(emm, kay, tee);
     }
 
     // C-NO-PT-WD test helper. Zero out all known-token balances for a
