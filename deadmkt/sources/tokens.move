@@ -1517,7 +1517,9 @@ module deadmkt::tokens {
         assert!(min_trade > 0 && amount < min_trade,
             error::invalid_argument(E_DUST_TOO_LARGE));
 
-        // Recipient must be registered and alive
+        // Recipient must be registered. (Liveness is NOT required: a dust
+        // donation is a zero-sum credit into the recipient's own escrow and
+        // refreshes their last_activity, same as any settlement credit.)
         let recipient_addr = nft::get_trustee_address(recipient_nft_id);
         assert!(escrow::is_registered(recipient_addr),
             error::not_found(E_NOT_REGISTERED));

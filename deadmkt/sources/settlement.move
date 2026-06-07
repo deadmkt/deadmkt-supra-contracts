@@ -483,6 +483,12 @@ module deadmkt::settlement {
         // Enforce the higher of global min_trade_quantity and per-pair min_quantity.
         let global_min = pool_config::get_min_trade_quantity();
         let effective_min = if (global_min > market.min_quantity) { global_min } else { market.min_quantity };
+        // SET-2 calibration note: effective_min floors the BASE quantity only.
+        // The derived quote (fill_quantity * midpoint / 1e8, below) is NOT floored,
+        // so a matcher-valid fill at a sub-1.0 midpoint price can round quote to 0
+        // and abort E_QUOTE_AMOUNT_ZERO (clean abort, no partial swap, but wastes
+        // the gas payer's tx). Calibrate per-pair min_quantity against the lowest
+        // expected price so the smallest allowed fill still yields quote >= 1.
         assert!(fill_quantity >= effective_min, error::invalid_argument(E_QUANTITY_TOO_SMALL));
 
         let base_metadata = market.base_metadata;
