@@ -931,4 +931,156 @@ module deadmkt::settlement_tests {
             b"BTC-USDC", 100,
         );
     }
+
+    // ================================================================
+    // SET-5: settle_match guard-branch coverage
+    //
+    // Closes the coverage gap flagged by the 2026-06-07 treatment recon for
+    // the 9-step verification chain. These REUSE the committed happy-path
+    // signed vectors (no new signing harness): the Order params are the EXACT
+    // signed values from test_settle_match_happy (buyer nft 1 / pubkey1,
+    // seller nft 2 / pubkey2, price 5e12, qty 1e8, batch 0, nonces 0001/0002,
+    // symbol BTC-USDC). Only the surrounding state, fill_quantity, or one
+    // signature is varied so the targeted abort is the first divergence from
+    // the happy path. quote-overflow (E_QUOTE_AMOUNT_ZERO/OVERFLOW) needs a
+    // fresh sub-1.0-price signed vector -> deferred to the post-deploy harness.
+    // ================================================================
+
+    #[test_only]
+    fun valid_buyer_sig(): vector<u8> {
+        x"aa0d06b32530024fd2d6c063ef7b064201207e7802041c7698894ebcc470b5e773eee78fcd4435af602dd77c98eebb1c70b6c66edfc0be75126ee0de84f75a06"
+    }
+
+    #[test_only]
+    fun valid_seller_sig(): vector<u8> {
+        x"f228ffdca42fd2cb688adc09beb923fad022c0f5e75cf1e8b05982bf1208d39ae70765f349b69bd485330380076e6a3e69d1befdd07f7f9313dc9e936f685a0b"
+    }
+
+    // Full happy-path fixture: mints nft 1/2 with pubkey1/2, registers escrow,
+    // deposits FA (seller 1.0 base, buyer 50000.0 quote), adds the BTC-USDC market.
+    #[test_only]
+    fun setup_settle_fixture(
+        framework: &signer, deployer: &signer,
+        buyer_trustee: &signer, buyer_ben: &signer,
+        seller_trustee: &signer, seller_ben: &signer,
+        submitter: &signer,
+    ) acquires TestMintCap, TestFAMintRef {
+        setup_full(framework, deployer);
+        let buyer_trustee_addr = signer::address_of(buyer_trustee);
+        let seller_trustee_addr = signer::address_of(seller_trustee);
+        fund_supra(buyer_trustee_addr, DEFAULT_BOND);
+        fund_supra(signer::address_of(buyer_ben), 0);
+        fund_supra(seller_trustee_addr, DEFAULT_BOND);
+        fund_supra(signer::address_of(seller_ben), 0);
+        fund_supra(signer::address_of(submitter), 0);
+
+        nft::mint_pair(buyer_trustee, pubkey1(), signer::address_of(buyer_ben), buyer_trustee_addr);
+        nft::mint_pair(seller_trustee, pubkey2(), signer::address_of(seller_ben), seller_trustee_addr);
+        // mint order is deterministic: buyer = nft 1, seller = nft 2 (asserted in test_settle_match_happy)
+
+        escrow::register_trader(buyer_trustee, 1, 30, true);
+        escrow::register_trader(seller_trustee, 2, 30, true);
+
+        let base_addr = get_base_addr();
+        let quote_addr = get_quote_addr();
+        mint_base_to(seller_trustee_addr, 100000000);
+        mint_quote_to(buyer_trustee_addr, 5000000000000);
+        escrow::deposit(seller_trustee, base_addr, 100000000);
+        escrow::deposit(buyer_trustee, quote_addr, 5000000000000);
+
+        settlement::add_market_pair(deployer, b"BTC-USDC", base_addr, quote_addr, 1);
+    }
+
+    // SET5-1: invalid buyer signature rejected (sig verify, step 4)
+    #[test(framework = @0x1, deployer = @deadmkt, buyer_trustee = @0xBEEF, buyer_ben = @0xCAFE, seller_trustee = @0xDEAD, seller_ben = @0xFACE, submitter = @0xABCD)]
+    #[expected_failure(abort_code = 65547, location = deadmkt::settlement)] // E_INVALID_BUYER_SIG = 11, invalid_argument
+    fun test_settle_bad_buyer_sig(framework: &signer, deployer: &signer, buyer_trustee: &signer, buyer_ben: &signer, seller_trustee: &signer, seller_ben: &signer, submitter: &signer) acquires TestMintCap, TestFAMintRef {
+        setup_settle_fixture(framework, deployer, buyer_trustee, buyer_ben, seller_trustee, seller_ben, submitter);
+        settlement::settle_match(
+            submitter, 0, 0,
+            1, 1, 5000000000000, 100000000, 0, x"0001",
+            x"00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", // 64 zero bytes -> invalid sig
+            2, 0, 5000000000000, 100000000, 0, x"0002", valid_seller_sig(),
+            b"BTC-USDC", 100000000,
+        );
+    }
+
+    // SET5-2: fill_quantity exceeds the signed order quantity (overfill, step 5)
+    #[test(framework = @0x1, deployer = @deadmkt, buyer_trustee = @0xBEEF, buyer_ben = @0xCAFE, seller_trustee = @0xDEAD, seller_ben = @0xFACE, submitter = @0xABCD)]
+    #[expected_failure(abort_code = 196629, location = deadmkt::settlement)] // E_BUYER_OVERFILL = 21, invalid_state
+    fun test_settle_overfill(framework: &signer, deployer: &signer, buyer_trustee: &signer, buyer_ben: &signer, seller_trustee: &signer, seller_ben: &signer, submitter: &signer) acquires TestMintCap, TestFAMintRef {
+        setup_settle_fixture(framework, deployer, buyer_trustee, buyer_ben, seller_trustee, seller_ben, submitter);
+        settlement::settle_match(
+            submitter, 0, 0,
+            1, 1, 5000000000000, 100000000, 0, x"0001", valid_buyer_sig(),
+            2, 0, 5000000000000, 100000000, 0, x"0002", valid_seller_sig(),
+            b"BTC-USDC", 100000001, // > signed quantity 100000000
+        );
+    }
+
+    // SET5-3: identical match re-submitted -> idempotency reject (step 6).
+    // Uses HALF fills so the overfill check (step 5) passes on resubmit
+    // (50M + 50M <= 100M), isolating E_ALREADY_SETTLED.
+    #[test(framework = @0x1, deployer = @deadmkt, buyer_trustee = @0xBEEF, buyer_ben = @0xCAFE, seller_trustee = @0xDEAD, seller_ben = @0xFACE, submitter = @0xABCD)]
+    #[expected_failure(abort_code = 524303, location = deadmkt::settlement)] // E_ALREADY_SETTLED = 15, already_exists
+    fun test_settle_idempotency(framework: &signer, deployer: &signer, buyer_trustee: &signer, buyer_ben: &signer, seller_trustee: &signer, seller_ben: &signer, submitter: &signer) acquires TestMintCap, TestFAMintRef {
+        setup_settle_fixture(framework, deployer, buyer_trustee, buyer_ben, seller_trustee, seller_ben, submitter);
+        // First half-fill settles cleanly
+        settlement::settle_match(
+            submitter, 0, 0,
+            1, 1, 5000000000000, 100000000, 0, x"0001", valid_buyer_sig(),
+            2, 0, 5000000000000, 100000000, 0, x"0002", valid_seller_sig(),
+            b"BTC-USDC", 50000000,
+        );
+        // Identical resubmit -> same match_hash -> E_ALREADY_SETTLED
+        settlement::settle_match(
+            submitter, 0, 0,
+            1, 1, 5000000000000, 100000000, 0, x"0001", valid_buyer_sig(),
+            2, 0, 5000000000000, 100000000, 0, x"0002", valid_seller_sig(),
+            b"BTC-USDC", 50000000,
+        );
+    }
+
+    // SET5-4: batch older than settlement_max_age (staleness, step 1)
+    #[test(framework = @0x1, deployer = @deadmkt, buyer_trustee = @0xBEEF, buyer_ben = @0xCAFE, seller_trustee = @0xDEAD, seller_ben = @0xFACE, submitter = @0xABCD)]
+    #[expected_failure(abort_code = 196608, location = deadmkt::settlement)] // E_BATCH_TOO_OLD = 0, invalid_state
+    fun test_settle_stale_batch(framework: &signer, deployer: &signer, buyer_trustee: &signer, buyer_ben: &signer, seller_trustee: &signer, seller_ben: &signer, submitter: &signer) acquires TestMintCap, TestFAMintRef {
+        setup_settle_fixture(framework, deployer, buyer_trustee, buyer_ben, seller_trustee, seller_ben, submitter);
+        advance_blocks(framework, 1000); // ~50 batches >> settlement_max_age (30)
+        settlement::settle_match(
+            submitter, 0, 0, // batch_id = 0, now far in the past
+            1, 1, 5000000000000, 100000000, 0, x"0001", valid_buyer_sig(),
+            2, 0, 5000000000000, 100000000, 0, x"0002", valid_seller_sig(),
+            b"BTC-USDC", 100000000,
+        );
+    }
+
+    // SET5-5: settling against a deactivated market (market active, step 7)
+    #[test(framework = @0x1, deployer = @deadmkt, buyer_trustee = @0xBEEF, buyer_ben = @0xCAFE, seller_trustee = @0xDEAD, seller_ben = @0xFACE, submitter = @0xABCD)]
+    #[expected_failure(abort_code = 196625, location = deadmkt::settlement)] // E_MARKET_NOT_ACTIVE = 17, invalid_state
+    fun test_settle_market_inactive(framework: &signer, deployer: &signer, buyer_trustee: &signer, buyer_ben: &signer, seller_trustee: &signer, seller_ben: &signer, submitter: &signer) acquires TestMintCap, TestFAMintRef {
+        setup_settle_fixture(framework, deployer, buyer_trustee, buyer_ben, seller_trustee, seller_ben, submitter);
+        settlement::deactivate_market(deployer, b"BTC-USDC");
+        settlement::settle_match(
+            submitter, 0, 0,
+            1, 1, 5000000000000, 100000000, 0, x"0001", valid_buyer_sig(),
+            2, 0, 5000000000000, 100000000, 0, x"0002", valid_seller_sig(),
+            b"BTC-USDC", 100000000,
+        );
+    }
+
+    // SET5-6: blocked NFT past the enforcement grace window (blocked-grace, step 3).
+    // enforcement_at_batch = 0 -> enforcement active at batch 0 (no grace remaining).
+    #[test(framework = @0x1, deployer = @deadmkt, buyer_trustee = @0xBEEF, buyer_ben = @0xCAFE, seller_trustee = @0xDEAD, seller_ben = @0xFACE, submitter = @0xABCD)]
+    #[expected_failure(abort_code = 327708, location = deadmkt::settlement)] // E_NFT_BLOCKED = 28, permission_denied
+    fun test_settle_blocked_past_grace(framework: &signer, deployer: &signer, buyer_trustee: &signer, buyer_ben: &signer, seller_trustee: &signer, seller_ben: &signer, submitter: &signer) acquires TestMintCap, TestFAMintRef {
+        setup_settle_fixture(framework, deployer, buyer_trustee, buyer_ben, seller_trustee, seller_ben, submitter);
+        pool_config::block_nft_for_test(1, @0xDEAD, 0); // block buyer, enforcement active now
+        settlement::settle_match(
+            submitter, 0, 0,
+            1, 1, 5000000000000, 100000000, 0, x"0001", valid_buyer_sig(),
+            2, 0, 5000000000000, 100000000, 0, x"0002", valid_seller_sig(),
+            b"BTC-USDC", 100000000,
+        );
+    }
 }
