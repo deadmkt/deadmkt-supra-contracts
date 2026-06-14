@@ -1796,10 +1796,10 @@ module deadmkt::tokens {
         process_roll(roll);
     }
 
-    /// Test helper: poke a PendingMint into NftMintState at the trustee's
-    /// address without staging Treasury / PendingMintEscrow / dVRF state.
-    /// Used by exits_tests to exercise the rev6 pending-mint guard on
-    /// execute_burn_pair.
+    // Test helper: poke a PendingMint into NftMintState at the trustee's
+    // address without staging Treasury / PendingMintEscrow / dVRF state.
+    // Used by exits_tests to exercise the rev6 pending-mint guard on
+    // execute_burn_pair.
     #[test_only]
     public fun set_pending_mint_for_test(
         trustee: &signer,
@@ -1822,8 +1822,8 @@ module deadmkt::tokens {
         };
     }
 
-    /// Test helper: clear PendingMint from NftMintState. Mirror of the
-    /// above; used by tests that want to exercise the post-resolve path.
+    // Test helper: clear PendingMint from NftMintState. Mirror of the
+    // above; used by tests that want to exercise the post-resolve path.
     #[test_only]
     public fun clear_pending_mint_for_test(addr: address) acquires NftMintState {
         if (exists<NftMintState>(addr)) {

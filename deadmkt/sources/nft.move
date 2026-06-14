@@ -451,8 +451,8 @@ module deadmkt::nft {
     // View functions
     // ================================================================
 
-    /// Get the current beneficiary (owner of the BeneficiaryNFT object).
-    /// Follows transfers automatically.
+    // Get the current beneficiary (owner of the BeneficiaryNFT object).
+    // Follows transfers automatically.
     #[view]
     public fun get_beneficiary(nft_id: u64): address acquires NFTRegistry {
         let registry = borrow_global<NFTRegistry>(@deadmkt);
@@ -465,8 +465,8 @@ module deadmkt::nft {
         object::owner(obj)
     }
 
-    /// Get the Ed25519 public key registered for a trustee's NFT.
-    /// Aborts if NFT has been burned (TrusteeNFT resource destroyed).
+    // Get the Ed25519 public key registered for a trustee's NFT.
+    // Aborts if NFT has been burned (TrusteeNFT resource destroyed).
     #[view]
     public fun get_trustee_pubkey(nft_id: u64): vector<u8> acquires NFTRegistry, TrusteeNFT {
         let registry = borrow_global<NFTRegistry>(@deadmkt);
@@ -484,8 +484,8 @@ module deadmkt::nft {
         nft.ed25519_pubkey
     }
 
-    /// Get the trustee address for an NFT ID.
-    /// Returns address even for burned NFTs (registry entry persists).
+    // Get the trustee address for an NFT ID.
+    // Returns address even for burned NFTs (registry entry persists).
     #[view]
     public fun get_trustee_address(nft_id: u64): address acquires NFTRegistry {
         let registry = borrow_global<NFTRegistry>(@deadmkt);
@@ -496,34 +496,34 @@ module deadmkt::nft {
         *table::borrow(&registry.trustee_nfts, nft_id)
     }
 
-    /// Check if an address currently holds a TrusteeNFT.
+    // Check if an address currently holds a TrusteeNFT.
     #[view]
     public fun is_trustee(addr: address): bool {
         exists<TrusteeNFT>(addr)
     }
 
-    /// Get total NFTs ever minted (includes burned).
+    // Get total NFTs ever minted (includes burned).
     #[view]
     public fun get_total_minted(): u64 acquires NFTRegistry {
         borrow_global<NFTRegistry>(@deadmkt).total_minted
     }
 
-    /// Get NFT config: (burn_cooldown_seconds, admin).
+    // Get NFT config: (burn_cooldown_seconds, admin).
     #[view]
     public fun get_nft_config(): (u64, address) acquires NftConfig {
         let config = borrow_global<NftConfig>(@deadmkt);
         (config.burn_cooldown_seconds, config.admin)
     }
 
-    /// Check if an NFT pair has been burned.
+    // Check if an NFT pair has been burned.
     #[view]
     public fun is_burned(nft_id: u64): bool acquires NFTRegistry {
         let registry = borrow_global<NFTRegistry>(@deadmkt);
         table::contains(&registry.burned, nft_id)
     }
 
-    /// Get the NFT ID owned by a trustee address.
-    /// Returns (true, id) if the address has a TrusteeNFT, (false, 0) otherwise.
+    // Get the NFT ID owned by a trustee address.
+    // Returns (true, id) if the address has a TrusteeNFT, (false, 0) otherwise.
     #[view]
     public fun get_trustee_nft_id(addr: address): (bool, u64) acquires TrusteeNFT {
         if (!exists<TrusteeNFT>(addr)) {
@@ -533,14 +533,14 @@ module deadmkt::nft {
         (true, nft.id)
     }
 
-    /// True if an NFT has an outstanding burn request.
+    // True if an NFT has an outstanding burn request.
     #[view]
     public fun is_burn_requested(nft_id: u64): bool acquires NFTRegistry {
         let registry = borrow_global<NFTRegistry>(@deadmkt);
         table::contains(&registry.burn_requested_at, nft_id)
     }
 
-    /// Batch number at which the burn was requested (0 if not requested).
+    // Batch number at which the burn was requested (0 if not requested).
     #[view]
     public fun get_burn_request_batch(nft_id: u64): u64 acquires NFTRegistry {
         let registry = borrow_global<NFTRegistry>(@deadmkt);
@@ -551,7 +551,7 @@ module deadmkt::nft {
         }
     }
 
-    /// Sponsor address for an NFT (capital provider; receives burn refund).
+    // Sponsor address for an NFT (capital provider; receives burn refund).
     #[view]
     public fun get_sponsor(nft_id: u64): address acquires NFTRegistry {
         let registry = borrow_global<NFTRegistry>(@deadmkt);
@@ -562,14 +562,14 @@ module deadmkt::nft {
         *table::borrow(&registry.sponsors, nft_id)
     }
 
-    /// True if the NFT was deregistered at some point (R51 cooldown source).
+    // True if the NFT was deregistered at some point (R51 cooldown source).
     #[view]
     public fun was_deregistered(nft_id: u64): bool acquires NFTRegistry {
         let registry = borrow_global<NFTRegistry>(@deadmkt);
         table::contains(&registry.deregistered_at, nft_id)
     }
 
-    /// Timestamp of last deregistration (0 if never deregistered).
+    // Timestamp of last deregistration (0 if never deregistered).
     #[view]
     public fun get_dereg_time(nft_id: u64): u64 acquires NFTRegistry {
         let registry = borrow_global<NFTRegistry>(@deadmkt);
@@ -580,8 +580,8 @@ module deadmkt::nft {
         }
     }
 
-    /// Timestamp at which the TrusteeNFT was created (tenure source for decay).
-    /// Aborts if NFT is burned (TrusteeNFT destroyed).
+    // Timestamp at which the TrusteeNFT was created (tenure source for decay).
+    // Aborts if NFT is burned (TrusteeNFT destroyed).
     #[view]
     public fun get_mint_timestamp(nft_id: u64): u64 acquires NFTRegistry, TrusteeNFT {
         let registry = borrow_global<NFTRegistry>(@deadmkt);
@@ -598,8 +598,8 @@ module deadmkt::nft {
         nft.created_at
     }
 
-    /// Timestamp of last N: 0 -> 1 transition (bootstrap lockout source).
-    /// Returns 0 if no mint has ever happened.
+    // Timestamp of last N: 0 -> 1 transition (bootstrap lockout source).
+    // Returns 0 if no mint has ever happened.
     #[view]
     public fun get_cohort_started_at(): u64 acquires NFTRegistry {
         borrow_global<NFTRegistry>(@deadmkt).cohort_started_at

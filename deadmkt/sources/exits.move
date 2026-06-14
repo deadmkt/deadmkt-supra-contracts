@@ -295,12 +295,12 @@ module deadmkt::exits {
     // View: preview_burn_refund
     // ================================================================
 
-    /// Live computation of what `execute_burn_pair` would pay if it ran now.
-    /// Reflects bootstrap lockout (returns 0 if locked out), the carve-out
-    /// (returns treasury_balance if N==1), and the time-decay + pro-rata
-    /// combo for the normal case.
-    ///
-    /// Does NOT mutate state. Safe to call as a view.
+    // Live computation of what `execute_burn_pair` would pay if it ran now.
+    // Reflects bootstrap lockout (returns 0 if locked out), the carve-out
+    // (returns treasury_balance if N==1), and the time-decay + pro-rata
+    // combo for the normal case.
+    //
+    // Does NOT mutate state. Safe to call as a view.
     #[view]
     public fun preview_burn_refund(nft_id: u64): u64 {
         // Bootstrap lockout makes "what would I get" undefined; surface 0.
@@ -348,7 +348,7 @@ module deadmkt::exits {
     #[view]
     public fun get_bootstrap_grace_secs(): u64 { BOOTSTRAP_GRACE_SECS }
 
-    /// True if the bootstrap lockout would block a burn right now.
+    // True if the bootstrap lockout would block a burn right now.
     #[view]
     public fun is_bootstrap_locked(): bool {
         let n_now = pool_config::get_live_nft_count();
