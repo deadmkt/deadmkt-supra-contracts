@@ -261,7 +261,9 @@ module deadmkt::escrow_tests {
         let trustee_addr = signer::address_of(trustee);
         fund_supra(trustee_addr, DEFAULT_BOND);
         fund_supra(beneficiary_addr, 0);
-        nft::mint_pair(trustee, dummy_pubkey(pubkey_seed), beneficiary_addr, trustee_addr);
+        // DMKT14: beneficiary role removed -- mint_trustee_nft takes (trustee, pubkey, sponsor).
+        // beneficiary_addr is still funded above so wrong-caller tests can use it as a non-trustee.
+        nft::mint_trustee_nft(trustee, dummy_pubkey(pubkey_seed), trustee_addr);
         let (_, nft_id) = nft::get_trustee_nft_id(trustee_addr);
         nft_id
     }
@@ -443,7 +445,8 @@ module deadmkt::escrow_tests {
         let token_addr = get_test_token_addr();
         escrow::deposit(trustee, token_addr, FA_AMOUNT);
 
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id);
+        // DMKT14: trustee signs every withdrawal path (beneficiary removed).
+        escrow::request_rushed_withdrawal(trustee, nft_id);
 
         assert!(escrow::has_pending_rushed(nft_id) == true, 1100);
     }
@@ -463,10 +466,10 @@ module deadmkt::escrow_tests {
         let token_addr = get_test_token_addr();
         escrow::deposit(trustee, token_addr, FA_AMOUNT);
 
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id);
+        escrow::request_rushed_withdrawal(trustee, nft_id);
         assert!(escrow::has_pending_rushed(nft_id) == true, 1200);
 
-        escrow::cancel_rushed_withdrawal(beneficiary_acct, nft_id);
+        escrow::cancel_rushed_withdrawal(trustee, nft_id);
         assert!(escrow::has_pending_rushed(nft_id) == false, 1201);
     }
 
@@ -495,7 +498,7 @@ module deadmkt::escrow_tests {
         let token_addr = get_test_token_addr();
         escrow::deposit(trustee, token_addr, FA_AMOUNT);
 
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id); // E_RUSHED_NOT_ENABLED
+        escrow::request_rushed_withdrawal(trustee, nft_id); // E_RUSHED_NOT_ENABLED
     }
 
     // ================================================================
@@ -511,7 +514,7 @@ module deadmkt::escrow_tests {
             framework, deployer, trustee, signer::address_of(beneficiary_acct),
         );
 
-        escrow::start_holding_period(beneficiary_acct, nft_id);
+        escrow::start_holding_period(trustee, nft_id);
 
         let (_, _, _, holding_started, _, trigger) = escrow::get_withdrawal_config(nft_id);
         assert!(holding_started == true, 1600);
@@ -534,9 +537,9 @@ module deadmkt::escrow_tests {
         let token_addr = get_test_token_addr();
         escrow::deposit(trustee, token_addr, FA_AMOUNT);
 
-        escrow::start_holding_period(beneficiary_acct, nft_id);
+        escrow::start_holding_period(trustee, nft_id);
         // Rushed blocked while holding period active
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id); // E_HOLDING_PERIOD_ACTIVE
+        escrow::request_rushed_withdrawal(trustee, nft_id); // E_HOLDING_PERIOD_ACTIVE
     }
 
     // ================================================================
@@ -555,9 +558,9 @@ module deadmkt::escrow_tests {
         let token_addr = get_test_token_addr();
         escrow::deposit(trustee, token_addr, FA_AMOUNT);
 
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id);
+        escrow::request_rushed_withdrawal(trustee, nft_id);
         // Holding blocked while rushed pending
-        escrow::start_holding_period(beneficiary_acct, nft_id); // E_PENDING_WITHDRAWAL
+        escrow::start_holding_period(trustee, nft_id); // E_PENDING_WITHDRAWAL
     }
 
     // ================================================================
@@ -573,8 +576,8 @@ module deadmkt::escrow_tests {
             framework, deployer, trustee, signer::address_of(beneficiary_acct),
         );
 
-        escrow::start_holding_period(beneficiary_acct, nft_id);
-        escrow::cancel_holding_period(beneficiary_acct, nft_id);
+        escrow::start_holding_period(trustee, nft_id);
+        escrow::cancel_holding_period(trustee, nft_id);
 
         let (_, _, _, holding_started, _, trigger) = escrow::get_withdrawal_config(nft_id);
         assert!(holding_started == false, 1900);
@@ -603,7 +606,7 @@ module deadmkt::escrow_tests {
         // Don't deposit anything -- balances are zero
         assert!(escrow::is_registered(signer::address_of(trustee)) == true, 2300);
 
-        escrow::deregister_trader(beneficiary_acct, nft_id);
+        escrow::deregister_trader(trustee, nft_id);
 
         assert!(escrow::is_registered(signer::address_of(trustee)) == false, 2301);
         assert!(pool_config::get_live_nft_count() == 0, 2302);
@@ -625,7 +628,7 @@ module deadmkt::escrow_tests {
         let token_addr = get_test_token_addr();
         escrow::deposit(trustee, token_addr, FA_AMOUNT);
 
-        escrow::deregister_trader(beneficiary_acct, nft_id); // E_ESCROW_NOT_EMPTY
+        escrow::deregister_trader(trustee, nft_id); // E_ESCROW_NOT_EMPTY
     }
 
     // ================================================================
@@ -658,7 +661,7 @@ module deadmkt::escrow_tests {
         let nft_id = setup_registered_trader(
             framework, deployer, trustee, signer::address_of(beneficiary_acct),
         );
-        escrow::start_holding_period(beneficiary_acct, nft_id);
+        escrow::start_holding_period(trustee, nft_id);
         advance_time(framework, 30 * SECONDS_PER_DAY + 1);
 
         assert!(escrow::is_active(nft_id) == false, 2700);
@@ -697,8 +700,8 @@ module deadmkt::escrow_tests {
         let token_addr = get_test_token_addr();
         escrow::deposit(trustee, token_addr, FA_AMOUNT);
 
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id);
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id); // E_WITHDRAWAL_ALREADY_PENDING
+        escrow::request_rushed_withdrawal(trustee, nft_id);
+        escrow::request_rushed_withdrawal(trustee, nft_id); // E_WITHDRAWAL_ALREADY_PENDING
     }
 
     // ================================================================
@@ -717,7 +720,7 @@ module deadmkt::escrow_tests {
         );
 
         // Deregister (empty balances)
-        escrow::deregister_trader(beneficiary_acct, nft_id);
+        escrow::deregister_trader(trustee, nft_id);
         assert!(escrow::is_registered(trustee_addr) == false, 3000);
         assert!(pool_config::get_live_nft_count() == 0, 3001);
 
@@ -734,13 +737,16 @@ module deadmkt::escrow_tests {
     }
 
     // ================================================================
-    // PRIORITY 2: Beneficiary permission tests
-    // Every beneficiary-side entry point needs a wrong-caller test.
+    // PRIORITY 2: Trustee permission tests (DMKT14)
+    // Every withdrawal/holding/deregister entry point now requires the
+    // TRUSTEE signer and gates on E_NOT_TRUSTEE. These wrong-caller tests
+    // call as a non-trustee (rando) and expect permission_denied(E_NOT_TRUSTEE).
+    // (Was E_NOT_BENEFICIARY before the beneficiary role was removed.)
     // ================================================================
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE, rando = @0xBAD)]
-    #[expected_failure(abort_code = 327685, location = deadmkt::escrow)]
-    fun test_deregister_not_beneficiary(
+    #[expected_failure(abort_code = 327681, location = deadmkt::escrow)]
+    fun test_deregister_not_trustee(
         framework: &signer, deployer: &signer,
         trustee: &signer, beneficiary_acct: &signer, rando: &signer,
     ) acquires TestMintCap, TestFAMintRef {
@@ -748,12 +754,12 @@ module deadmkt::escrow_tests {
             framework, deployer, trustee, signer::address_of(beneficiary_acct),
         );
         account::create_account_for_test(signer::address_of(rando));
-        escrow::deregister_trader(rando, nft_id); // E_NOT_BENEFICIARY
+        escrow::deregister_trader(rando, nft_id); // E_NOT_TRUSTEE
     }
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE, rando = @0xBAD)]
-    #[expected_failure(abort_code = 327685, location = deadmkt::escrow)]
-    fun test_request_rushed_not_beneficiary(
+    #[expected_failure(abort_code = 327681, location = deadmkt::escrow)]
+    fun test_request_rushed_not_trustee(
         framework: &signer, deployer: &signer,
         trustee: &signer, beneficiary_acct: &signer, rando: &signer,
     ) acquires TestMintCap, TestFAMintRef {
@@ -763,15 +769,15 @@ module deadmkt::escrow_tests {
         let token_addr = get_test_token_addr();
         escrow::deposit(trustee, token_addr, FA_AMOUNT);
         account::create_account_for_test(signer::address_of(rando));
-        escrow::request_rushed_withdrawal(rando, nft_id); // E_NOT_BENEFICIARY
+        escrow::request_rushed_withdrawal(rando, nft_id); // E_NOT_TRUSTEE
     }
 
     // C-NO-PT-WD: test_execute_rushed_not_beneficiary deleted. Equivalent
     // SUPRA-only coverage in tokens_tests.move (test_tk_rushed_supra_not_beneficiary).
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE, rando = @0xBAD)]
-    #[expected_failure(abort_code = 327685, location = deadmkt::escrow)]
-    fun test_cancel_rushed_not_beneficiary(
+    #[expected_failure(abort_code = 327681, location = deadmkt::escrow)]
+    fun test_cancel_rushed_not_trustee(
         framework: &signer, deployer: &signer,
         trustee: &signer, beneficiary_acct: &signer, rando: &signer,
     ) acquires TestMintCap, TestFAMintRef {
@@ -780,14 +786,14 @@ module deadmkt::escrow_tests {
         );
         let token_addr = get_test_token_addr();
         escrow::deposit(trustee, token_addr, FA_AMOUNT);
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id);
+        escrow::request_rushed_withdrawal(trustee, nft_id);
         account::create_account_for_test(signer::address_of(rando));
-        escrow::cancel_rushed_withdrawal(rando, nft_id); // E_NOT_BENEFICIARY
+        escrow::cancel_rushed_withdrawal(rando, nft_id); // E_NOT_TRUSTEE
     }
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE, rando = @0xBAD)]
-    #[expected_failure(abort_code = 327685, location = deadmkt::escrow)]
-    fun test_start_holding_not_beneficiary(
+    #[expected_failure(abort_code = 327681, location = deadmkt::escrow)]
+    fun test_start_holding_not_trustee(
         framework: &signer, deployer: &signer,
         trustee: &signer, beneficiary_acct: &signer, rando: &signer,
     ) acquires TestMintCap, TestFAMintRef {
@@ -795,21 +801,21 @@ module deadmkt::escrow_tests {
             framework, deployer, trustee, signer::address_of(beneficiary_acct),
         );
         account::create_account_for_test(signer::address_of(rando));
-        escrow::start_holding_period(rando, nft_id); // E_NOT_BENEFICIARY
+        escrow::start_holding_period(rando, nft_id); // E_NOT_TRUSTEE
     }
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE, rando = @0xBAD)]
-    #[expected_failure(abort_code = 327685, location = deadmkt::escrow)]
-    fun test_cancel_holding_not_beneficiary(
+    #[expected_failure(abort_code = 327681, location = deadmkt::escrow)]
+    fun test_cancel_holding_not_trustee(
         framework: &signer, deployer: &signer,
         trustee: &signer, beneficiary_acct: &signer, rando: &signer,
     ) acquires TestMintCap, TestFAMintRef {
         let nft_id = setup_registered_trader(
             framework, deployer, trustee, signer::address_of(beneficiary_acct),
         );
-        escrow::start_holding_period(beneficiary_acct, nft_id);
+        escrow::start_holding_period(trustee, nft_id);
         account::create_account_for_test(signer::address_of(rando));
-        escrow::cancel_holding_period(rando, nft_id); // E_NOT_BENEFICIARY
+        escrow::cancel_holding_period(rando, nft_id); // E_NOT_TRUSTEE
     }
 
     // C-NO-PT-WD: test_claim_all_not_beneficiary deleted. Equivalent
@@ -829,7 +835,7 @@ module deadmkt::escrow_tests {
         let nft_id = setup_registered_trader(
             framework, deployer, trustee, signer::address_of(beneficiary_acct),
         );
-        escrow::cancel_holding_period(beneficiary_acct, nft_id); // E_NO_HOLDING_PERIOD
+        escrow::cancel_holding_period(trustee, nft_id); // E_NO_HOLDING_PERIOD
     }
 
     // Cancel holding after expiry
@@ -842,9 +848,9 @@ module deadmkt::escrow_tests {
         let nft_id = setup_registered_trader(
             framework, deployer, trustee, signer::address_of(beneficiary_acct),
         );
-        escrow::start_holding_period(beneficiary_acct, nft_id);
+        escrow::start_holding_period(trustee, nft_id);
         advance_time(framework, 30 * SECONDS_PER_DAY + 1);
-        escrow::cancel_holding_period(beneficiary_acct, nft_id); // E_ALREADY_EXPIRED
+        escrow::cancel_holding_period(trustee, nft_id); // E_ALREADY_EXPIRED
     }
 
     // C-NO-PT-WD: test_execute_rushed_no_pending deleted. Equivalent
@@ -860,7 +866,7 @@ module deadmkt::escrow_tests {
         let nft_id = setup_registered_trader(
             framework, deployer, trustee, signer::address_of(beneficiary_acct),
         );
-        escrow::cancel_rushed_withdrawal(beneficiary_acct, nft_id); // E_NO_PENDING_WITHDRAWAL
+        escrow::cancel_rushed_withdrawal(trustee, nft_id); // E_NO_PENDING_WITHDRAWAL
     }
 
     // Deregister with pending rushed
@@ -876,8 +882,8 @@ module deadmkt::escrow_tests {
         let _token_addr = get_test_token_addr();
         // Don't deposit -- rushed request doesn't check balance.
         // This way escrow is empty and the pending_rushed check fires.
-        escrow::request_rushed_withdrawal(beneficiary_acct, nft_id);
-        escrow::deregister_trader(beneficiary_acct, nft_id); // E_PENDING_WITHDRAWAL
+        escrow::request_rushed_withdrawal(trustee, nft_id);
+        escrow::deregister_trader(trustee, nft_id); // E_PENDING_WITHDRAWAL
     }
 
     // Register with wrong nft_id
@@ -891,7 +897,7 @@ module deadmkt::escrow_tests {
         let _nft_id1 = mint_nft_pair(trustee, signer::address_of(beneficiary_acct), 0xAA);
         fund_supra(signer::address_of(trustee2), DEFAULT_BOND);
         fund_supra(@0xDEAF, 0);
-        nft::mint_pair(trustee2, dummy_pubkey(0xBB), @0xDEAF, signer::address_of(trustee2));
+        nft::mint_trustee_nft(trustee2, dummy_pubkey(0xBB), signer::address_of(trustee2));
         let (_, nft_id2) = nft::get_trustee_nft_id(signer::address_of(trustee2));
         // trustee tries to register with trustee2's nft_id
         escrow::register_trader(trustee, nft_id2, 30, true); // E_NFT_MISMATCH
@@ -927,7 +933,7 @@ module deadmkt::escrow_tests {
         assert!(days == 30, 4200);
         assert!(rushed == true, 4201);
 
-        escrow::deregister_trader(beneficiary_acct, nft_id);
+        escrow::deregister_trader(trustee, nft_id);
         // Re-register with different config
         escrow::register_trader(trustee, nft_id, 7, false);
 
@@ -1150,7 +1156,7 @@ module deadmkt::escrow_tests {
         escrow::drain_balances_for_test(nft_id);
 
         // Deregister
-        escrow::deregister_trader(beneficiary_acct, nft_id);
+        escrow::deregister_trader(trustee, nft_id);
 
         // Count decremented via remove_heartbeat
         assert!(pool_config::get_live_nft_count() == 0, 10502);
@@ -1191,7 +1197,7 @@ module deadmkt::escrow_tests {
         escrow::drain_balances_for_test(nft_id);
 
         // Deregister -- remove_heartbeat is no-op (already reaped)
-        escrow::deregister_trader(beneficiary_acct, nft_id);
+        escrow::deregister_trader(trustee, nft_id);
 
         // Count still 0, no double decrement
         assert!(pool_config::get_live_nft_count() == 0, 10604);
@@ -1470,8 +1476,8 @@ module deadmkt::escrow_tests {
         let token_addr = get_test_token_addr();
         escrow::deposit(trustee, token_addr, FA_AMOUNT);
 
-        // Beneficiary starts wind-down, let it fully expire
-        escrow::start_holding_period(beneficiary_acct, nft_id);
+        // Trustee starts wind-down, let it fully expire
+        escrow::start_holding_period(trustee, nft_id);
         advance_time(framework, 30 * SECONDS_PER_DAY + 1);
 
         escrow::reactivate(trustee);

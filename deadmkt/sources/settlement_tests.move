@@ -648,7 +648,7 @@ module deadmkt::settlement_tests {
         fund_supra(signer::address_of(reporter), 0);
 
         // Mint NFT with known pubkey (nft_id = 1)
-        nft::mint_pair(trustee, pubkey1(), beneficiary_addr, signer::address_of(trustee));
+        nft::mint_trustee_nft(trustee, pubkey1(), signer::address_of(trustee));
         let (_, accused_nft_id) = nft::get_trustee_nft_id(trustee_addr);
         assert!(accused_nft_id == 1, 7000);
 
@@ -711,7 +711,7 @@ module deadmkt::settlement_tests {
         fund_supra(signer::address_of(trustee), DEFAULT_BOND);
         fund_supra(signer::address_of(beneficiary_acct), 0);
         fund_supra(signer::address_of(reporter), 0);
-        nft::mint_pair(trustee, pubkey1(), signer::address_of(beneficiary_acct), signer::address_of(trustee));
+        nft::mint_trustee_nft(trustee, pubkey1(), signer::address_of(trustee));
 
         // Only 3 hashes -- not > commits_per_batch (3), must be strictly greater
         let hashes = vector::empty<vector<u8>>();
@@ -737,7 +737,7 @@ module deadmkt::settlement_tests {
         fund_supra(signer::address_of(trustee), DEFAULT_BOND);
         fund_supra(signer::address_of(beneficiary_acct), 0);
         fund_supra(signer::address_of(reporter), 0);
-        nft::mint_pair(trustee, pubkey1(), signer::address_of(beneficiary_acct), signer::address_of(trustee));
+        nft::mint_trustee_nft(trustee, pubkey1(), signer::address_of(trustee));
 
         // Block the NFT first
         pool_config::block_nft_for_test(1, @0xDEAD, 9999);
@@ -767,7 +767,7 @@ module deadmkt::settlement_tests {
         fund_supra(signer::address_of(trustee), DEFAULT_BOND);
         fund_supra(signer::address_of(beneficiary_acct), 0);
         fund_supra(signer::address_of(reporter), 0);
-        nft::mint_pair(trustee, pubkey1(), signer::address_of(beneficiary_acct), signer::address_of(trustee));
+        nft::mint_trustee_nft(trustee, pubkey1(), signer::address_of(trustee));
 
         // Advance to batch 35 (700 blocks, bpb=20). settlement_max_age=30, so batch_id=0 is stale.
         advance_blocks(framework, 701);
@@ -818,8 +818,8 @@ module deadmkt::settlement_tests {
         fund_supra(signer::address_of(submitter), 0);
 
         // Mint NFT pair 1 (buyer, pubkey1) and pair 2 (seller, pubkey2)
-        nft::mint_pair(buyer_trustee, pubkey1(), buyer_ben_addr, signer::address_of(buyer_trustee));
-        nft::mint_pair(seller_trustee, pubkey2(), seller_ben_addr, signer::address_of(seller_trustee));
+        nft::mint_trustee_nft(buyer_trustee, pubkey1(), signer::address_of(buyer_trustee));
+        nft::mint_trustee_nft(seller_trustee, pubkey2(), signer::address_of(seller_trustee));
 
         let (_, buyer_nft_id) = nft::get_trustee_nft_id(buyer_trustee_addr);
         let (_, seller_nft_id) = nft::get_trustee_nft_id(seller_trustee_addr);
@@ -895,7 +895,7 @@ module deadmkt::settlement_tests {
         fund_supra(signer::address_of(trustee), DEFAULT_BOND);
         fund_supra(signer::address_of(ben), 0);
         fund_supra(signer::address_of(submitter), 0);
-        nft::mint_pair(trustee, pubkey1(), signer::address_of(ben), signer::address_of(trustee));
+        nft::mint_trustee_nft(trustee, pubkey1(), signer::address_of(trustee));
 
         settlement::settle_match(
             submitter, 0, 0,
@@ -921,8 +921,8 @@ module deadmkt::settlement_tests {
         fund_supra(signer::address_of(t2), DEFAULT_BOND);
         fund_supra(signer::address_of(b2), 0);
         fund_supra(signer::address_of(sub), 0);
-        nft::mint_pair(t1, pubkey1(), signer::address_of(b1), signer::address_of(t1));
-        nft::mint_pair(t2, pubkey2(), signer::address_of(b2), signer::address_of(t2));
+        nft::mint_trustee_nft(t1, pubkey1(), signer::address_of(t1));
+        nft::mint_trustee_nft(t2, pubkey2(), signer::address_of(t2));
 
         settlement::settle_match(
             sub, 0, 0,
@@ -974,8 +974,8 @@ module deadmkt::settlement_tests {
         fund_supra(signer::address_of(seller_ben), 0);
         fund_supra(signer::address_of(submitter), 0);
 
-        nft::mint_pair(buyer_trustee, pubkey1(), signer::address_of(buyer_ben), buyer_trustee_addr);
-        nft::mint_pair(seller_trustee, pubkey2(), signer::address_of(seller_ben), seller_trustee_addr);
+        nft::mint_trustee_nft(buyer_trustee, pubkey1(), buyer_trustee_addr);
+        nft::mint_trustee_nft(seller_trustee, pubkey2(), seller_trustee_addr);
         // mint order is deterministic: buyer = nft 1, seller = nft 2 (asserted in test_settle_match_happy)
 
         escrow::register_trader(buyer_trustee, 1, 30, true);

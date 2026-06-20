@@ -5,13 +5,14 @@
 /// on transfer_between (settlement path). This keeps settlement fast
 /// and parallelizable.
 ///
-/// Funds only flow to the beneficiary. Trustees deposit and trade.
-/// Beneficiaries withdraw (rushed or holding period -> claim_all).
+/// The trustee signs every fund-exit path (DMKT14: beneficiary removed).
+/// Withdrawals (rushed or holding period -> claim_all) deliver SUPRA to a
+/// `recipient` address chosen by the trustee at call time, in tokens.move.
 ///
 /// FRIENDS: deadmkt::settlement (calls transfer_between)
 /// CALLS:   deadmkt::pool_config (record_heartbeat, remove_heartbeat)
 ///          deadmkt::nft (record_deregistration -- friend)
-/// READS:   deadmkt::nft (is_trustee, get_trustee_address, get_beneficiary)
+/// READS:   deadmkt::nft (is_trustee, get_trustee_address)
 ///          pool_config (is_blocked, is_enforcement_active -- R50/R52)
 ///
 /// IMPORT PATHS: Adjust per VERIFIED_IMPORTS.md after Build 1A.
@@ -54,7 +55,8 @@ module deadmkt::escrow {
     const E_NFT_MISMATCH: u64 = 2;
     const E_ALREADY_REGISTERED: u64 = 3;
     const E_NOT_REGISTERED: u64 = 4;
-    const E_NOT_BENEFICIARY: u64 = 5;
+    // 5 retired (was E_NOT_BENEFICIARY -- DMKT14 removed the beneficiary;
+    // trustee-identity gates now use E_NOT_TRUSTEE)
     const E_NOT_ACTIVE: u64 = 6;
     const E_ESCROW_NOT_EMPTY: u64 = 7;
     const E_PENDING_WITHDRAWAL: u64 = 8;
@@ -171,7 +173,6 @@ module deadmkt::escrow {
     struct TraderDeregistered has drop, store {
         nft_id: u64,
         trustee: address,
-        beneficiary: address,
         timestamp: u64,
     }
 
@@ -413,19 +414,19 @@ module deadmkt::escrow {
         });
     }
 
-    /// Deregister a trader. All balances must be zero. Called by beneficiary.
-    /// Must be done BEFORE nft::burn_pair() to prevent fund lockup.
+    /// Deregister a trader. All balances must be zero. Called by the trustee.
+    /// Must be done BEFORE burning the NFT to prevent fund lockup.
     public entry fun deregister_trader(
-        beneficiary: &signer,
+        caller: &signer,
         nft_id: u64,
     ) acquires Escrow, WithdrawalConfig {
-        let beneficiary_addr = signer::address_of(beneficiary);
+        let caller_addr = signer::address_of(caller);
         let now = timestamp::now_seconds();
 
-        // Verify caller is beneficiary
+        // Verify caller is the trustee
         assert!(
-            nft::get_beneficiary(nft_id) == beneficiary_addr,
-            error::permission_denied(E_NOT_BENEFICIARY)
+            nft::get_trustee_address(nft_id) == caller_addr,
+            error::permission_denied(E_NOT_TRUSTEE)
         );
 
         let trustee_addr = get_trustee_addr(nft_id);
@@ -474,7 +475,6 @@ module deadmkt::escrow {
         event::emit(TraderDeregistered {
             nft_id,
             trustee: trustee_addr,
-            beneficiary: beneficiary_addr,
             timestamp: now,
         });
     }
@@ -549,7 +549,6 @@ module deadmkt::escrow {
         event::emit(TraderDeregistered {
             nft_id,
             trustee: trustee_addr,
-            beneficiary: nft::get_beneficiary(nft_id),
             timestamp: now,
         });
     }
@@ -630,15 +629,15 @@ module deadmkt::escrow {
     /// the grace clock. Amount is determined at execution time as min balance
     /// across all known tokens (equal triples).
     public entry fun request_rushed_withdrawal(
-        beneficiary: &signer,
+        caller: &signer,
         nft_id: u64,
     ) acquires WithdrawalConfig {
-        let beneficiary_addr = signer::address_of(beneficiary);
+        let caller_addr = signer::address_of(caller);
         let now = timestamp::now_seconds();
 
         assert!(
-            nft::get_beneficiary(nft_id) == beneficiary_addr,
-            error::permission_denied(E_NOT_BENEFICIARY)
+            nft::get_trustee_address(nft_id) == caller_addr,
+            error::permission_denied(E_NOT_TRUSTEE)
         );
 
         let trustee_addr = get_trustee_addr(nft_id);
@@ -674,14 +673,14 @@ module deadmkt::escrow {
 
     /// Cancel a pending rushed withdrawal.
     public entry fun cancel_rushed_withdrawal(
-        beneficiary: &signer,
+        caller: &signer,
         nft_id: u64,
     ) acquires WithdrawalConfig {
-        let beneficiary_addr = signer::address_of(beneficiary);
+        let caller_addr = signer::address_of(caller);
 
         assert!(
-            nft::get_beneficiary(nft_id) == beneficiary_addr,
-            error::permission_denied(E_NOT_BENEFICIARY)
+            nft::get_trustee_address(nft_id) == caller_addr,
+            error::permission_denied(E_NOT_TRUSTEE)
         );
 
         let trustee_addr = get_trustee_addr(nft_id);
@@ -704,15 +703,15 @@ module deadmkt::escrow {
     /// Start a holding period. After expiry, beneficiary can claim_all.
     /// MUTUAL EXCLUSION: Cannot start if rushed withdrawal is pending.
     public entry fun start_holding_period(
-        beneficiary: &signer,
+        caller: &signer,
         nft_id: u64,
     ) acquires WithdrawalConfig {
-        let beneficiary_addr = signer::address_of(beneficiary);
+        let caller_addr = signer::address_of(caller);
         let now = timestamp::now_seconds();
 
         assert!(
-            nft::get_beneficiary(nft_id) == beneficiary_addr,
-            error::permission_denied(E_NOT_BENEFICIARY)
+            nft::get_trustee_address(nft_id) == caller_addr,
+            error::permission_denied(E_NOT_TRUSTEE)
         );
 
         let trustee_addr = get_trustee_addr(nft_id);
@@ -735,15 +734,15 @@ module deadmkt::escrow {
 
     /// Cancel an active holding period. Must not already be expired.
     public entry fun cancel_holding_period(
-        beneficiary: &signer,
+        caller: &signer,
         nft_id: u64,
     ) acquires WithdrawalConfig {
-        let beneficiary_addr = signer::address_of(beneficiary);
+        let caller_addr = signer::address_of(caller);
         let now = timestamp::now_seconds();
 
         assert!(
-            nft::get_beneficiary(nft_id) == beneficiary_addr,
-            error::permission_denied(E_NOT_BENEFICIARY)
+            nft::get_trustee_address(nft_id) == caller_addr,
+            error::permission_denied(E_NOT_TRUSTEE)
         );
 
         let trustee_addr = get_trustee_addr(nft_id);
@@ -777,14 +776,14 @@ module deadmkt::escrow {
     /// Does NOT transfer tokens -- caller uses debit_escrow for the actual withdrawal.
     /// Resets withdrawal config after authorization.
     public(friend) fun authorize_claim_all(
-        beneficiary_addr: address,
+        caller_addr: address,
         nft_id: u64,
     ): (address, u64) acquires Escrow, WithdrawalConfig {
         let now = timestamp::now_seconds();
 
         assert!(
-            nft::get_beneficiary(nft_id) == beneficiary_addr,
-            error::permission_denied(E_NOT_BENEFICIARY)
+            nft::get_trustee_address(nft_id) == caller_addr,
+            error::permission_denied(E_NOT_TRUSTEE)
         );
 
         let trustee_addr = get_trustee_addr(nft_id);
@@ -834,12 +833,12 @@ module deadmkt::escrow {
     /// Does NOT transfer tokens -- caller uses debit_escrow.
     /// Clears pending rushed withdrawal after authorization.
     public(friend) fun authorize_rushed_withdrawal(
-        beneficiary_addr: address,
+        caller_addr: address,
         nft_id: u64,
     ): (address, u64) acquires Escrow, WithdrawalConfig {
         assert!(
-            nft::get_beneficiary(nft_id) == beneficiary_addr,
-            error::permission_denied(E_NOT_BENEFICIARY)
+            nft::get_trustee_address(nft_id) == caller_addr,
+            error::permission_denied(E_NOT_TRUSTEE)
         );
 
         let trustee_addr = get_trustee_addr(nft_id);

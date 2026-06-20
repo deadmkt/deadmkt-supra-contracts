@@ -1,11 +1,10 @@
-// nft.move -- Unit Tests (burn-exit revision)
+// nft.move -- Unit Tests (DMKT14: beneficiary NFT removed)
 //
 // Tests cover the post-bond, post-burn_pair nft module shape:
-//   - mint_pair with sponsor + ops_treasury mint_fee withdrawal
+//   - mint_trustee_nft with sponsor + ops_treasury mint_fee withdrawal
 //   - admin transfer (propose/confirm/cancel)
 //   - cohort_started_at on N: 0 -> 1 transition
-//   - friend primitive semantics (set_burn_requested, destroy_pair)
-//   - new views (get_sponsor, is_burn_requested, get_mint_timestamp,
+//   - new views (get_sponsor, get_mint_timestamp,
 //     get_cohort_started_at, was_deregistered, get_dereg_time)
 //
 // The full burn-exit happy path is tested in exits_tests.move.
@@ -127,27 +126,24 @@ module deadmkt::nft_tests {
     }
 
     // ================================================================
-    // T2: mint_pair happy path
+    // T2: mint_trustee_nft happy path
     // ================================================================
 
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1, beneficiary = @0xA2, sponsor = @0xA3)]
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1, sponsor = @0xA3)]
     fun test_t2_mint_pair_happy(
         framework: &signer,
         deployer: &signer,
         trustee: &signer,
-        beneficiary: &signer,
         sponsor: &signer,
     ) acquires TestMintCap {
         setup_test(framework, deployer);
 
         let trustee_addr = signer::address_of(trustee);
-        let beneficiary_addr = signer::address_of(beneficiary);
         let sponsor_addr = signer::address_of(sponsor);
 
         fund_account(trustee_addr, TRUSTEE_FUNDING);
-        fund_account(beneficiary_addr, 0);
 
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), beneficiary_addr, sponsor_addr);
+        nft::mint_trustee_nft(trustee, dummy_pubkey(0xAA), sponsor_addr);
 
         // Registry assertions
         assert!(nft::get_total_minted() == 1, 200);
@@ -157,11 +153,8 @@ module deadmkt::nft_tests {
         assert!(has && nft_id == 1, 202);
 
         assert!(nft::get_trustee_address(1) == trustee_addr, 203);
-        assert!(nft::get_beneficiary(1) == beneficiary_addr, 204);
         assert!(nft::get_sponsor(1) == sponsor_addr, 205);
         assert!(!nft::is_burned(1), 206);
-        assert!(!nft::is_burn_requested(1), 207);
-        assert!(nft::get_burn_request_batch(1) == 0, 208);
         assert!(!nft::was_deregistered(1), 209);
         assert!(nft::get_dereg_time(1) == 0, 210);
 
@@ -175,22 +168,20 @@ module deadmkt::nft_tests {
     // T3: cohort_started_at fires on first mint
     // ================================================================
 
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1, beneficiary = @0xA2)]
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1)]
     fun test_t3_cohort_started_on_first_mint(
-        framework: &signer, deployer: &signer, trustee: &signer, beneficiary: &signer,
+        framework: &signer, deployer: &signer, trustee: &signer,
     ) acquires TestMintCap {
         setup_test(framework, deployer);
 
         let trustee_addr = signer::address_of(trustee);
-        let beneficiary_addr = signer::address_of(beneficiary);
         fund_account(trustee_addr, TRUSTEE_FUNDING);
-        fund_account(beneficiary_addr, 0);
 
         // Move time forward so cohort_started_at != 0 unambiguously after mint
         advance_time(framework, 100);
 
         assert!(nft::get_cohort_started_at() == 0, 300);
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), beneficiary_addr, trustee_addr);
+        nft::mint_trustee_nft(trustee, dummy_pubkey(0xAA), trustee_addr);
 
         let cohort_ts = nft::get_cohort_started_at();
         assert!(cohort_ts > 0, 301);
@@ -198,7 +189,7 @@ module deadmkt::nft_tests {
     }
 
     // ================================================================
-    // T4: mint_pair invalid pubkey aborts
+    // T4: mint_trustee_nft invalid pubkey aborts
     // ================================================================
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1)]
@@ -212,7 +203,7 @@ module deadmkt::nft_tests {
 
         let short_pubkey = vector::empty<u8>();
         vector::push_back(&mut short_pubkey, 0x01);
-        nft::mint_pair(trustee, short_pubkey, @0xA2, trustee_addr);
+        nft::mint_trustee_nft(trustee, short_pubkey, trustee_addr);
     }
 
     // ================================================================
@@ -228,9 +219,9 @@ module deadmkt::nft_tests {
         let trustee_addr = signer::address_of(trustee);
         fund_account(trustee_addr, TRUSTEE_FUNDING * 2);
 
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), @0xA2, trustee_addr);
+        nft::mint_trustee_nft(trustee, dummy_pubkey(0xAA), trustee_addr);
         // Second mint with same trustee aborts.
-        nft::mint_pair(trustee, dummy_pubkey(0xBB), @0xA2, trustee_addr);
+        nft::mint_trustee_nft(trustee, dummy_pubkey(0xBB), trustee_addr);
     }
 
     // ================================================================
@@ -246,7 +237,7 @@ module deadmkt::nft_tests {
         let trustee_addr = signer::address_of(trustee);
         fund_account(trustee_addr, TRUSTEE_FUNDING);
 
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), @0xA2, @0x0);
+        nft::mint_trustee_nft(trustee, dummy_pubkey(0xAA), @0x0);
     }
 
     // ================================================================
@@ -262,7 +253,7 @@ module deadmkt::nft_tests {
         let trustee_addr = signer::address_of(trustee);
         fund_account(trustee_addr, DEFAULT_MINT_FEE - 1);
 
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), @0xA2, trustee_addr);
+        nft::mint_trustee_nft(trustee, dummy_pubkey(0xAA), trustee_addr);
     }
 
     // ================================================================
@@ -279,7 +270,7 @@ module deadmkt::nft_tests {
 
         advance_time(framework, 100);
         let mint_time = timestamp::now_seconds();
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), @0xA2, trustee_addr);
+        nft::mint_trustee_nft(trustee, dummy_pubkey(0xAA), trustee_addr);
 
         assert!(nft::get_mint_timestamp(1) == mint_time, 800);
     }
@@ -362,10 +353,10 @@ module deadmkt::nft_tests {
         fund_account(t1_addr, TRUSTEE_FUNDING);
         fund_account(t2_addr, TRUSTEE_FUNDING);
 
-        nft::mint_pair(trustee1, dummy_pubkey(0xAA), @0xB1, t1_addr);
+        nft::mint_trustee_nft(trustee1, dummy_pubkey(0xAA), t1_addr);
         assert!(nft::get_total_minted() == 1, 1200);
 
-        nft::mint_pair(trustee2, dummy_pubkey(0xBB), @0xB2, t2_addr);
+        nft::mint_trustee_nft(trustee2, dummy_pubkey(0xBB), t2_addr);
         assert!(nft::get_total_minted() == 2, 1201);
     }
 }

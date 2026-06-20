@@ -150,7 +150,7 @@ module deadmkt::tokens_tests {
         let trustee_addr = signer::address_of(trustee);
         fund_supra(trustee_addr, NFT_BOND + supra_amount);
         fund_supra(beneficiary_addr, 0);
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), beneficiary_addr, trustee_addr);
+        nft::mint_trustee_nft(trustee, dummy_pubkey(0xAA), trustee_addr);
         let (_, nft_id) = nft::get_trustee_nft_id(trustee_addr);
         escrow::register_trader(trustee, nft_id, 30, true);
         nft_id
@@ -164,7 +164,7 @@ module deadmkt::tokens_tests {
         let trustee_addr = signer::address_of(trustee);
         fund_supra(trustee_addr, NFT_BOND + supra_amount);
         fund_supra(beneficiary_addr, 0);
-        nft::mint_pair(trustee, dummy_pubkey(0xBB), beneficiary_addr, trustee_addr);
+        nft::mint_trustee_nft(trustee, dummy_pubkey(0xBB), trustee_addr);
         let (_, nft_id) = nft::get_trustee_nft_id(trustee_addr);
         escrow::register_trader(trustee, nft_id, 30, true);
         nft_id
@@ -1154,7 +1154,7 @@ module deadmkt::tokens_tests {
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
 
         // Try to deregister while mint is pending -- should fail
-        tokens::safe_deregister(ben, nft_id);
+        tokens::safe_deregister(trustee, nft_id);
     }
 
     // ================================================================
@@ -1940,11 +1940,12 @@ module deadmkt::tokens_tests {
     }
 
     // ================================================================
-    // T-TK-69: burn_to_beneficiary sends SUPRA to beneficiary
+    // T-TK-69: burn_for_profit sends SUPRA to the recipient
+    // (DMKT14: trustee signs, profit SUPRA goes to per-call recipient)
     // ================================================================
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
-    fun test_tk_69_burn_to_beneficiary(
+    fun test_tk_69_burn_for_profit(
         framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
     ) acquires TestMintCap {
         let nft_id = setup_registered_trader(framework, deployer, trustee,
@@ -1956,11 +1957,11 @@ module deadmkt::tokens_tests {
         let ben_addr = signer::address_of(ben);
         let ben_supra_before = coin::balance<SupraCoin>(ben_addr);
 
-        // Burn 100 triples from escrow, SUPRA to beneficiary
+        // Burn 100 triples from escrow, profit SUPRA to the recipient (ben_addr)
         let burn_amount: u64 = 10000000; // 100 tokens each
-        tokens::burn_to_beneficiary(trustee, burn_amount);
+        tokens::burn_for_profit(trustee, burn_amount, ben_addr);
 
-        // Beneficiary received SUPRA
+        // Recipient received SUPRA
         let supra_return = burn_amount * 3 * 100; // SUPRA_PER_TOKEN_UNIT = 100
         let ben_supra_after = coin::balance<SupraCoin>(ben_addr);
         assert!(ben_supra_after == ben_supra_before + supra_return, 6901);
@@ -2146,6 +2147,11 @@ module deadmkt::tokens_tests {
     // authorize_* function in escrow.move, so abort `location` is
     // `deadmkt::escrow` (unchanged from the deleted tests).
     //
+    // DMKT14: the beneficiary role was removed. The TRUSTEE now signs every
+    // exit path and supplies a `recipient` address that receives the SUPRA
+    // payout. Identity gates that used to assert E_NOT_BENEFICIARY now assert
+    // E_NOT_TRUSTEE.
+    //
     // Naming convention:
     //   test_tk_rushed_supra_*    -> tokens::rushed_withdrawal_as_supra
     //   test_tk_claim_all_supra_* -> tokens::claim_all_as_supra
@@ -2161,14 +2167,14 @@ module deadmkt::tokens_tests {
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
 
-        escrow::request_rushed_withdrawal(ben, nft_id);
+        escrow::request_rushed_withdrawal(trustee, nft_id);
         advance_blocks(framework, 601); // past rushed_grace_batches=30 * 20 blocks
         let ben_addr = signer::address_of(ben);
         let ben_supra_before = coin::balance<SupraCoin>(ben_addr);
 
-        tokens::rushed_withdrawal_as_supra(ben, nft_id);
+        tokens::rushed_withdrawal_as_supra(trustee, nft_id, ben_addr);
 
-        // Beneficiary received SUPRA from the burn.
+        // Recipient received SUPRA from the burn.
         let ben_supra_after = coin::balance<SupraCoin>(ben_addr);
         assert!(ben_supra_after > ben_supra_before, 8000);
 
@@ -2186,9 +2192,9 @@ module deadmkt::tokens_tests {
             signer::address_of(ben), EVEN_SUPRA);
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
-        escrow::request_rushed_withdrawal(ben, nft_id);
+        escrow::request_rushed_withdrawal(trustee, nft_id);
         // Don't advance blocks -- gate should fire.
-        tokens::rushed_withdrawal_as_supra(ben, nft_id);
+        tokens::rushed_withdrawal_as_supra(trustee, nft_id, signer::address_of(ben));
     }
 
     // -- rushed_withdrawal_as_supra: E_NO_PENDING_WITHDRAWAL
@@ -2202,13 +2208,16 @@ module deadmkt::tokens_tests {
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
         // No request_rushed_withdrawal -- gate should fire.
-        tokens::rushed_withdrawal_as_supra(ben, nft_id);
+        tokens::rushed_withdrawal_as_supra(trustee, nft_id, signer::address_of(ben));
     }
 
-    // -- rushed_withdrawal_as_supra: E_NOT_BENEFICIARY
+    // -- rushed_withdrawal_as_supra: E_NOT_TRUSTEE
+    // DMKT14: caller must be the trustee. A non-trustee (rando) now trips
+    // the trustee-identity gate (E_NOT_TRUSTEE = 1 -> permission_denied = 327681)
+    // inside escrow::authorize_rushed_withdrawal.
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE, rando = @0xBAD)]
-    #[expected_failure(abort_code = 327685, location = deadmkt::escrow)]
-    fun test_tk_rushed_supra_not_beneficiary(
+    #[expected_failure(abort_code = 327681, location = deadmkt::escrow)]
+    fun test_tk_rushed_supra_not_trustee(
         framework: &signer, deployer: &signer,
         trustee: &signer, ben: &signer, rando: &signer,
     ) acquires TestMintCap {
@@ -2216,10 +2225,10 @@ module deadmkt::tokens_tests {
             signer::address_of(ben), EVEN_SUPRA);
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
-        escrow::request_rushed_withdrawal(ben, nft_id);
+        escrow::request_rushed_withdrawal(trustee, nft_id);
         advance_blocks(framework, 601);
         account::create_account_for_test(signer::address_of(rando));
-        tokens::rushed_withdrawal_as_supra(rando, nft_id);
+        tokens::rushed_withdrawal_as_supra(rando, nft_id, signer::address_of(ben));
     }
 
     // -- rushed_withdrawal_as_supra: E_BLOCKED_GRACE_PERIOD (R52)
@@ -2232,10 +2241,10 @@ module deadmkt::tokens_tests {
             signer::address_of(ben), EVEN_SUPRA);
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
-        escrow::request_rushed_withdrawal(ben, nft_id);
+        escrow::request_rushed_withdrawal(trustee, nft_id);
         advance_blocks(framework, 601);
         pool_config::block_nft_for_test(nft_id, @0xDEAD, 9999);
-        tokens::rushed_withdrawal_as_supra(ben, nft_id);
+        tokens::rushed_withdrawal_as_supra(trustee, nft_id, signer::address_of(ben));
     }
 
     // -- claim_all_as_supra: happy path via manual holding period
@@ -2248,12 +2257,12 @@ module deadmkt::tokens_tests {
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
 
-        escrow::start_holding_period(ben, nft_id);
+        escrow::start_holding_period(trustee, nft_id);
         advance_time(framework, 31 * SECONDS_PER_DAY);
         let ben_addr = signer::address_of(ben);
         let ben_supra_before = coin::balance<SupraCoin>(ben_addr);
 
-        tokens::claim_all_as_supra(ben, nft_id);
+        tokens::claim_all_as_supra(trustee, nft_id, ben_addr);
 
         let ben_supra_after = coin::balance<SupraCoin>(ben_addr);
         assert!(ben_supra_after > ben_supra_before, 8100);
@@ -2274,7 +2283,7 @@ module deadmkt::tokens_tests {
         let ben_addr = signer::address_of(ben);
         let ben_supra_before = coin::balance<SupraCoin>(ben_addr);
 
-        tokens::claim_all_as_supra(ben, nft_id);
+        tokens::claim_all_as_supra(trustee, nft_id, ben_addr);
 
         let ben_supra_after = coin::balance<SupraCoin>(ben_addr);
         assert!(ben_supra_after > ben_supra_before, 8110);
@@ -2291,13 +2300,16 @@ module deadmkt::tokens_tests {
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
         // No holding period started, no inactivity. Gate should fire.
-        tokens::claim_all_as_supra(ben, nft_id);
+        tokens::claim_all_as_supra(trustee, nft_id, signer::address_of(ben));
     }
 
-    // -- claim_all_as_supra: E_NOT_BENEFICIARY
+    // -- claim_all_as_supra: E_NOT_TRUSTEE
+    // DMKT14: caller must be the trustee. A non-trustee (rando) now trips
+    // the trustee-identity gate (E_NOT_TRUSTEE = 1 -> permission_denied = 327681)
+    // inside escrow::authorize_claim_all.
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE, rando = @0xBAD)]
-    #[expected_failure(abort_code = 327685, location = deadmkt::escrow)]
-    fun test_tk_claim_all_supra_not_beneficiary(
+    #[expected_failure(abort_code = 327681, location = deadmkt::escrow)]
+    fun test_tk_claim_all_supra_not_trustee(
         framework: &signer, deployer: &signer,
         trustee: &signer, ben: &signer, rando: &signer,
     ) acquires TestMintCap {
@@ -2305,10 +2317,10 @@ module deadmkt::tokens_tests {
             signer::address_of(ben), EVEN_SUPRA);
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
-        escrow::start_holding_period(ben, nft_id);
+        escrow::start_holding_period(trustee, nft_id);
         advance_time(framework, 31 * SECONDS_PER_DAY);
         account::create_account_for_test(signer::address_of(rando));
-        tokens::claim_all_as_supra(rando, nft_id);
+        tokens::claim_all_as_supra(rando, nft_id, signer::address_of(ben));
     }
 
     // -- claim_all_as_supra: E_BLOCKED_GRACE_PERIOD (R52)
@@ -2321,9 +2333,9 @@ module deadmkt::tokens_tests {
             signer::address_of(ben), EVEN_SUPRA);
         tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
         tokens::claim_mint(trustee);
-        escrow::start_holding_period(ben, nft_id);
+        escrow::start_holding_period(trustee, nft_id);
         advance_time(framework, 31 * SECONDS_PER_DAY);
         pool_config::block_nft_for_test(nft_id, @0xDEAD, 9999);
-        tokens::claim_all_as_supra(ben, nft_id);
+        tokens::claim_all_as_supra(trustee, nft_id, signer::address_of(ben));
     }
 }

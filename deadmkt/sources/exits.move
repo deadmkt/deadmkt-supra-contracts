@@ -1,9 +1,10 @@
-/// exits -- Burn-exit orchestrator (AOE4 + AOE10)
+/// exits -- Burn-exit orchestrator (AOE4)
 ///
-/// Hosts request_burn_pair + execute_burn_pair. Lives separately from nft.move
-/// to avoid module dependency cycles: nft<->tokens and nft<->escrow would
-/// not compile if execute_burn_pair were placed in nft.move (Move rejects
-/// cyclic module deps).
+/// Hosts the single-call burn_trustee_nft (DMKT14: the two-step
+/// request/execute collapsed into one trustee-signed call). Lives separately
+/// from nft.move to avoid module dependency cycles: nft<->tokens and
+/// nft<->escrow would not compile if the burn logic were placed in nft.move
+/// (Move rejects cyclic module deps).
 ///
 /// Dep direction: exits -> nft, escrow, tokens, pool_config, ops_treasury.
 /// Nothing imports exits (it is the protocol's top-level orchestrator).
@@ -28,12 +29,19 @@
 /// cleanly.
 ///
 /// Two payout destinations:
-///   - Mint-fee refund (from ops_treasury)    -> sponsor
-///   - Leftover-token-burn-to-SUPRA           -> beneficiary
+///   - Mint-fee refund (from ops_treasury)    -> sponsor (on-chain, immutable)
+///   - Leftover-token-burn-to-SUPRA           -> recipient (payout, supplied
+///                                               by the trustee per-call from
+///                                               node config)
+///
+/// Fallback (death-of-parent): once escrow::is_active(nft_id) == false (the
+/// trustee node was reaped), anyone may call burn_trustee_nft. In that path
+/// the caller-supplied recipient is IGNORED and the residual goes to the
+/// on-chain trustee address, so a random executor cannot redirect it.
 ///
 /// Bootstrap lockout: every cohort gets a 24-hour window to reach N >= 5
 /// before any burns are allowed (cohort_started_at resets on N: 0 -> 1
-/// transition in nft::mint_pair). Protects donor-bootstrap from
+/// transition in nft::mint_trustee_nft). Protects donor-bootstrap from
 /// arbitrage via the last-NFT carve-out.
 module deadmkt::exits {
 
@@ -55,15 +63,14 @@ module deadmkt::exits {
     // Error codes
     // ================================================================
 
-    const E_NOT_BENEFICIARY: u64 = 1;          // request: signer doesn't hold beneficiary NFT
-    const E_ALREADY_BURNING: u64 = 2;          // request: burn already requested
-    const E_NOT_BURNING: u64 = 3;              // execute: no outstanding request
-    const E_ALREADY_BURNED: u64 = 4;           // execute: registry.burned already contains nft_id
-    const E_NOT_TRUSTEE_OR_INACTIVE: u64 = 5;  // execute: caller not trustee and trustee still active
+    // 1, 2, 3 retired (were E_NOT_BENEFICIARY / E_ALREADY_BURNING /
+    // E_NOT_BURNING -- DMKT14 removed the request step + beneficiary).
+    const E_ALREADY_BURNED: u64 = 4;           // burn: registry.burned already contains nft_id
+    const E_NOT_TRUSTEE_OR_INACTIVE: u64 = 5;  // burn: caller not trustee and trustee still active
     const E_BURN_COOLDOWN: u64 = 6;            // R51: cooldown not elapsed since deregistration
     const E_BOOTSTRAP_LOCKOUT: u64 = 7;        // cohort < 5 NFTs and < 1 day old
     const E_NFT_NOT_FOUND: u64 = 8;
-    const E_PENDING_MINT_ACTIVE: u64 = 9;      // execute: trustee has unclaimed PendingMint
+    const E_PENDING_MINT_ACTIVE: u64 = 9;      // burn: trustee has unclaimed PendingMint
                                                // (would orphan token-backing SUPRA in
                                                // PendingMintEscrow). Trustee must wait for
                                                // hold to expire and claim_mint first, or
@@ -86,24 +93,16 @@ module deadmkt::exits {
     // ================================================================
 
     #[event]
-    struct BurnRequested has drop, store {
-        nft_id: u64,
-        beneficiary: address,
-        requested_at_batch: u64,
-        timestamp: u64,
-    }
-
-    #[event]
     struct BurnExecuted has drop, store {
         nft_id: u64,
-        executor: address,              // who called execute (trustee or fallback caller)
+        executor: address,              // who called burn (trustee or fallback caller)
         sponsor: address,
-        beneficiary: address,
+        recipient: address,             // where the token-burn SUPRA was sent (payout, or trustee in fallback)
         refund_supra: u64,              // amount paid from ops_treasury to sponsor
         treasury_before: u64,
         treasury_after: u64,
         active_nfts_before_burn: u64,
-        supra_to_beneficiary: u64,      // total SUPRA from token-burn at execute
+        supra_to_recipient: u64,        // total SUPRA from token-burn at exit
         is_fallback: bool,              // true if executed via is_active==false path
         is_last_nft: bool,              // true if N==1 carve-out fired
         nominal_refund: u64,            // what the time-decay formula would have paid (pre-cap)
@@ -111,62 +110,22 @@ module deadmkt::exits {
     }
 
     // ================================================================
-    // Entry: request_burn_pair
+    // Entry: burn_trustee_nft
     // ================================================================
 
-    /// Beneficiary requests that their NFT pair be burned.
-    ///
-    /// This is a commitment, not a reservation: there is no cancel path.
-    /// The trustee (or, if the trustee has been reaped, anyone) calls
-    /// execute_burn_pair at a later time to actually perform the burn.
-    ///
-    /// The beneficiary still has access to claim_all_as_supra +
-    /// rushed_withdrawal_as_supra during the request-execute gap if they
-    /// want to extract token escrow earlier; the burn-exit doesn't lock
-    /// those out.
-    public entry fun request_burn_pair(beneficiary: &signer, nft_id: u64) {
-        let beneficiary_addr = signer::address_of(beneficiary);
-        let now = timestamp::now_seconds();
-
-        assert!(
-            nft::get_beneficiary(nft_id) == beneficiary_addr,
-            error::permission_denied(E_NOT_BENEFICIARY)
-        );
-
-        assert!(
-            !nft::is_burn_requested(nft_id),
-            error::invalid_state(E_ALREADY_BURNING)
-        );
-
-        let batch = pool_config::get_current_batch_id();
-        nft::set_burn_requested(nft_id, batch);
-
-        event::emit(BurnRequested {
-            nft_id,
-            beneficiary: beneficiary_addr,
-            requested_at_batch: batch,
-            timestamp: now,
-        });
-    }
-
-    // ================================================================
-    // Entry: execute_burn_pair
-    // ================================================================
-
-    /// Execute the burn. Two paths:
+    /// Burn the trustee NFT in a single call (DMKT14). Two paths:
     ///   - Trustee path: signer's address matches the registered trustee.
+    ///     The token-burn SUPRA goes to `recipient` (the node's payout addr).
     ///   - Fallback path: trustee has been reaped (is_active(nft_id) == false);
-    ///     any signer can call ("death-of-parent" safety valve).
-    public entry fun execute_burn_pair(caller: &signer, nft_id: u64) {
+    ///     any signer can call ("death-of-parent" safety valve). The supplied
+    ///     `recipient` is IGNORED and the residual goes to the on-chain trustee
+    ///     address, so a random executor cannot redirect it.
+    public entry fun burn_trustee_nft(caller: &signer, nft_id: u64, recipient: address) {
         let caller_addr = signer::address_of(caller);
         let now = timestamp::now_seconds();
 
-        // ---- 1. Outstanding-request + not-already-burned ----
+        // ---- 1. Not-already-burned ----
 
-        assert!(
-            nft::is_burn_requested(nft_id),
-            error::invalid_state(E_NOT_BURNING)
-        );
         assert!(
             !nft::is_burned(nft_id),
             error::invalid_state(E_ALREADY_BURNED)
@@ -194,6 +153,11 @@ module deadmkt::exits {
             );
             true
         };
+
+        // Token-burn SUPRA destination: the trustee chooses `recipient` (payout)
+        // on the normal path; on the fallback path it is forced to the on-chain
+        // trustee address so a random executor cannot redirect it.
+        let payout = if (is_fallback) { trustee_addr } else { recipient };
 
         // ---- 3b. Pending-mint guard (rev6) ----
         //
@@ -224,10 +188,9 @@ module deadmkt::exits {
             );
         };
 
-        // ---- 5. Token sweep (drains escrow, sends SUPRA to beneficiary) ----
+        // ---- 5. Token sweep (drains escrow, sends SUPRA to the payout) ----
 
-        let beneficiary_addr = nft::get_beneficiary(nft_id);
-        let supra_to_beneficiary = tokens::burn_to_supra_for_exit(nft_id, beneficiary_addr);
+        let supra_to_recipient = tokens::burn_to_supra_for_exit(nft_id, payout);
 
         // ---- 6. Escrow deregister (single decrement site for live_nft_count) ----
 
@@ -267,9 +230,9 @@ module deadmkt::exits {
         let sponsor_addr = nft::get_sponsor(nft_id);
         ops_treasury::process_burn_refund(sponsor_addr, refund);
 
-        // ---- 9. Destroy NFTs + mark burned ----
+        // ---- 9. Destroy the NFT + mark burned ----
 
-        nft::destroy_pair(nft_id);
+        nft::destroy_trustee_nft(nft_id);
 
         // ---- 10. Emit event ----
 
@@ -278,12 +241,12 @@ module deadmkt::exits {
             nft_id,
             executor: caller_addr,
             sponsor: sponsor_addr,
-            beneficiary: beneficiary_addr,
+            recipient: payout,
             refund_supra: refund,
             treasury_before,
             treasury_after,
             active_nfts_before_burn: n_before,
-            supra_to_beneficiary,
+            supra_to_recipient,
             is_fallback,
             is_last_nft,
             nominal_refund: nominal,

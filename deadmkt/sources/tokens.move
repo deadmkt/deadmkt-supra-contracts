@@ -301,19 +301,19 @@ module deadmkt::tokens {
     // profit takeouts from exits without address-comparison heuristics.
     // Document the mapping wherever this event is consumed.
     const BURN_REASON_FROM_ESCROW: u8 = 0;      // gas top-up; SUPRA returns to escrow
-    const BURN_REASON_TO_BENEFICIARY: u8 = 1;   // profit takeout; SUPRA to beneficiary wallet
-    const BURN_REASON_RUSHED_WITHDRAWAL: u8 = 2; // emergency exit; SUPRA to beneficiary wallet
-    const BURN_REASON_CLAIM_ALL: u8 = 3;        // end-of-life exit; SUPRA to beneficiary wallet
-    const BURN_REASON_BURN_EXIT: u8 = 4;        // exits::execute_burn_pair sweep; SUPRA to beneficiary wallet
+    const BURN_REASON_PROFIT_TAKEOUT: u8 = 1;   // profit takeout; SUPRA to the recipient (payout)
+    const BURN_REASON_RUSHED_WITHDRAWAL: u8 = 2; // emergency exit; SUPRA to the recipient (payout)
+    const BURN_REASON_CLAIM_ALL: u8 = 3;        // end-of-life exit; SUPRA to the recipient (payout)
+    const BURN_REASON_BURN_EXIT: u8 = 4;        // exits::burn_trustee_nft sweep; SUPRA to the recipient (payout)
 
     #[event]
     struct MktBurned has drop, store {
         burner_address: address,
-        recipient_address: address,  // who receives the SUPRA (trustee or beneficiary)
+        recipient_address: address,  // who receives the SUPRA (trustee, or the payout recipient)
         amount_each: u64,
         supra_returned: u64,
         timestamp: u64,
-        // 0=from_escrow, 1=to_beneficiary, 2=rushed_withdrawal,
+        // 0=from_escrow, 1=profit_takeout, 2=rushed_withdrawal,
         // 3=claim_all, 4=burn_exit. See BURN_REASON_* consts.
         reason: u8,
     }
@@ -1189,23 +1189,21 @@ module deadmkt::tokens {
         });
     }
 
-    /// Burn equal triples from escrow, return SUPRA to beneficiary.
-    /// Trustee initiates the burn, but SUPRA goes to the beneficiary.
-    /// Use this for profit distribution.
-    public entry fun burn_to_beneficiary(
+    /// Burn equal triples from escrow, return SUPRA to `recipient`.
+    /// The trustee initiates the burn and chooses the recipient (the node
+    /// supplies its configured payout address). Use this for profit takeout.
+    public entry fun burn_for_profit(
         caller: &signer,
         burn_amount: u64,
+        recipient: address,
     ) acquires Treasury, GlobalMintState, TokenCaps {
         let caller_addr = signer::address_of(caller);
         assert!(escrow::is_registered(caller_addr),
             error::permission_denied(E_NOT_REGISTERED));
 
-        let (_, nft_id) = nft::get_trustee_nft_id(caller_addr);
-        let beneficiary_addr = nft::get_beneficiary(nft_id);
-
         let supra_return = burn_triples_from_escrow(caller_addr, burn_amount);
 
-        // Return SUPRA to beneficiary (profit payout)
+        // Return SUPRA to the recipient (profit payout)
         let treasury = borrow_global<Treasury>(@deadmkt);
         assert!(
             coin::balance<SupraCoin>(treasury.addr) >= supra_return,
@@ -1213,15 +1211,15 @@ module deadmkt::tokens {
         );
         let treasury_signer =
             account::create_signer_with_capability(&treasury.signer_cap);
-        coin::transfer<SupraCoin>(&treasury_signer, beneficiary_addr, supra_return);
+        coin::transfer<SupraCoin>(&treasury_signer, recipient, supra_return);
 
         event::emit(MktBurned {
             burner_address: caller_addr,
-            recipient_address: beneficiary_addr,
+            recipient_address: recipient,
             amount_each: burn_amount,
             supra_returned: supra_return,
             timestamp: timestamp::now_seconds(),
-            reason: BURN_REASON_TO_BENEFICIARY,
+            reason: BURN_REASON_PROFIT_TAKEOUT,
         });
     }
 
@@ -1257,28 +1255,28 @@ module deadmkt::tokens {
     }
 
     // ================================================================
-    // C3: claim_all_as_supra -- beneficiary exit as SUPRA
+    // C3: claim_all_as_supra -- trustee exit as SUPRA
     // ================================================================
 
-    /// Beneficiary claims all escrowed tokens as SUPRA.
-    /// Burns max equal triples from escrow, returns SUPRA to beneficiary.
-    /// Any imbalanced remainder stays in escrow (not wallet).
-    /// Tokens never pass through any wallet.
+    /// Trustee claims all escrowed tokens as SUPRA to `recipient` (payout).
+    /// Burns max equal triples from escrow. Any imbalanced remainder stays
+    /// in escrow (not wallet). Tokens never pass through any wallet.
     public entry fun claim_all_as_supra(
-        beneficiary: &signer,
+        caller: &signer,
         nft_id: u64,
+        recipient: address,
     ) acquires Treasury, GlobalMintState, TokenCaps {
-        let beneficiary_addr = signer::address_of(beneficiary);
+        let caller_addr = signer::address_of(caller);
 
         // Authorize and get max burnable triple amount
-        // (handles holding period, grace period, R52 checks)
+        // (verifies caller is the trustee; handles holding period, grace, R52)
         let (trustee_addr, burn_amount) =
-            escrow::authorize_claim_all(beneficiary_addr, nft_id);
+            escrow::authorize_claim_all(caller_addr, nft_id);
 
         if (burn_amount > 0) {
             let supra_return = burn_triples_from_escrow(trustee_addr, burn_amount);
 
-            // Return SUPRA to beneficiary
+            // Return SUPRA to the recipient (payout)
             let treasury = borrow_global<Treasury>(@deadmkt);
             assert!(
                 coin::balance<SupraCoin>(treasury.addr) >= supra_return,
@@ -1286,11 +1284,11 @@ module deadmkt::tokens {
             );
             let treasury_signer =
                 account::create_signer_with_capability(&treasury.signer_cap);
-            coin::transfer<SupraCoin>(&treasury_signer, beneficiary_addr, supra_return);
+            coin::transfer<SupraCoin>(&treasury_signer, recipient, supra_return);
 
             event::emit(MktBurned {
-                burner_address: beneficiary_addr,
-                recipient_address: beneficiary_addr,
+                burner_address: caller_addr,
+                recipient_address: recipient,
                 amount_each: burn_amount,
                 supra_returned: supra_return,
                 timestamp: timestamp::now_seconds(),
@@ -1305,14 +1303,14 @@ module deadmkt::tokens {
 
     /// No-signer variant of claim_all_as_supra used by the burn-exit orchestrator.
     /// Drains the equal EMM/KAY/TEE triple from nft_id's escrow, burns the
-    /// triple, returns SUPRA to beneficiary_addr. Bypasses holding-period +
+    /// triple, returns SUPRA to `recipient`. Bypasses holding-period +
     /// grace-period + R52 checks (the burn-exit choice supersedes them).
     ///
-    /// Returns the SUPRA amount paid to beneficiary (for the BurnExecuted event).
+    /// Returns the SUPRA amount paid to the recipient (for the BurnExecuted event).
     /// Returns 0 if no escrow exists or escrow is empty.
     public(friend) fun burn_to_supra_for_exit(
         nft_id: u64,
-        beneficiary_addr: address,
+        recipient: address,
     ): u64 acquires Treasury, GlobalMintState, TokenCaps {
         let (trustee_addr, burn_amount) = escrow::compute_min_triple_for_exit(nft_id);
         if (burn_amount == 0) {
@@ -1328,11 +1326,11 @@ module deadmkt::tokens {
         );
         let treasury_signer =
             account::create_signer_with_capability(&treasury.signer_cap);
-        coin::transfer<SupraCoin>(&treasury_signer, beneficiary_addr, supra_return);
+        coin::transfer<SupraCoin>(&treasury_signer, recipient, supra_return);
 
         event::emit(MktBurned {
             burner_address: trustee_addr,
-            recipient_address: beneficiary_addr,
+            recipient_address: recipient,
             amount_each: burn_amount,
             supra_returned: supra_return,
             timestamp: timestamp::now_seconds(),
@@ -1343,28 +1341,29 @@ module deadmkt::tokens {
     }
 
     // ================================================================
-    // rushed_withdrawal_as_supra -- beneficiary emergency exit as SUPRA
+    // rushed_withdrawal_as_supra -- trustee emergency exit as SUPRA
     // ================================================================
 
-    /// Beneficiary rushed withdrawal as SUPRA.
-    /// Burns max equal triples from escrow, returns SUPRA to beneficiary.
+    /// Trustee rushed withdrawal as SUPRA to `recipient` (payout).
+    /// Burns max equal triples from escrow.
     /// Requires prior request_rushed_withdrawal and grace period expiry.
     /// Tokens never pass through any wallet.
     public entry fun rushed_withdrawal_as_supra(
-        beneficiary: &signer,
+        caller: &signer,
         nft_id: u64,
+        recipient: address,
     ) acquires Treasury, GlobalMintState, TokenCaps {
-        let beneficiary_addr = signer::address_of(beneficiary);
+        let caller_addr = signer::address_of(caller);
 
         // Authorize and get max burnable triple amount
-        // (handles grace period, R52 freeze, pending state checks)
+        // (verifies caller is the trustee; handles grace, R52 freeze, pending)
         let (trustee_addr, burn_amount) =
-            escrow::authorize_rushed_withdrawal(beneficiary_addr, nft_id);
+            escrow::authorize_rushed_withdrawal(caller_addr, nft_id);
 
         if (burn_amount > 0) {
             let supra_return = burn_triples_from_escrow(trustee_addr, burn_amount);
 
-            // Return SUPRA to beneficiary
+            // Return SUPRA to the recipient (payout)
             let treasury = borrow_global<Treasury>(@deadmkt);
             assert!(
                 coin::balance<SupraCoin>(treasury.addr) >= supra_return,
@@ -1372,11 +1371,11 @@ module deadmkt::tokens {
             );
             let treasury_signer =
                 account::create_signer_with_capability(&treasury.signer_cap);
-            coin::transfer<SupraCoin>(&treasury_signer, beneficiary_addr, supra_return);
+            coin::transfer<SupraCoin>(&treasury_signer, recipient, supra_return);
 
             event::emit(MktBurned {
-                burner_address: beneficiary_addr,
-                recipient_address: beneficiary_addr,
+                burner_address: caller_addr,
+                recipient_address: recipient,
                 amount_each: burn_amount,
                 supra_returned: supra_return,
                 timestamp: timestamp::now_seconds(),
@@ -1627,7 +1626,7 @@ module deadmkt::tokens {
     // ================================================================
 
     public entry fun safe_deregister(
-        beneficiary: &signer,
+        caller: &signer,
         nft_id: u64,
     ) acquires NftMintState, GlobalMintState, TokenVault {
         let trustee_addr = nft::get_trustee_address(nft_id);
@@ -1645,7 +1644,7 @@ module deadmkt::tokens {
             error::invalid_state(E_HAS_ACTIVE_LOCKS));
 
         // All clear -- delegate to escrow
-        escrow::deregister_trader(beneficiary, nft_id);
+        escrow::deregister_trader(caller, nft_id);
     }
 
     // ================================================================

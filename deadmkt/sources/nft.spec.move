@@ -1,7 +1,7 @@
 /// nft.move -- Formal Specification
 ///
 /// Invariants, pre/post conditions, and abort conditions for the
-/// Trustee + Beneficiary NFT pair identity primitive (rev burn-exit).
+/// single Trustee NFT identity primitive (DMKT14: beneficiary removed).
 spec deadmkt::nft {
 
     // ================================================================
@@ -40,19 +40,17 @@ spec deadmkt::nft {
     }
 
     // ================================================================
-    // mint_pair
+    // mint_trustee_nft
     //
-    // Creates TrusteeNFT (soulbound at trustee addr),
-    // BeneficiaryNFT (transferable object sent to beneficiary).
+    // Creates TrusteeNFT (soulbound at trustee addr).
     // Stores sponsor immutably in registry.sponsors.
     // Withdraws mint_fee from trustee, forwards to ops_treasury.
     // Sets cohort_started_at if N: 0 -> 1 transition.
     // ================================================================
 
-    spec mint_pair(
+    spec mint_trustee_nft(
         trustee: &signer,
         ed25519_pubkey: vector<u8>,
-        beneficiary: address,
         sponsor: address,
     ) {
         let trustee_addr = signer::address_of(trustee);
@@ -114,16 +112,8 @@ spec deadmkt::nft {
     // Friend functions -- exits
     // ================================================================
 
-    // set_burn_requested aborts if already requested.
-    spec set_burn_requested(nft_id: u64, batch: u64) {
-        aborts_if !exists<NFTRegistry>(@deadmkt);
-        aborts_if table::spec_contains(global<NFTRegistry>(@deadmkt).burn_requested_at, nft_id)
-            with std::error::invalid_state(E_BURN_ALREADY_REQUESTED);
-        ensures table::spec_contains(global<NFTRegistry>(@deadmkt).burn_requested_at, nft_id);
-    }
-
-    // destroy_pair removes both NFTs and marks nft_id as burned.
-    spec destroy_pair(nft_id: u64) {
+    // destroy_trustee_nft removes the NFT and marks nft_id as burned.
+    spec destroy_trustee_nft(nft_id: u64) {
         aborts_if !exists<NFTRegistry>(@deadmkt);
         aborts_if !table::spec_contains(global<NFTRegistry>(@deadmkt).trustee_nfts, nft_id)
             with std::error::not_found(E_NFT_NOT_FOUND);
@@ -153,10 +143,6 @@ spec deadmkt::nft {
         aborts_if !exists<NFTRegistry>(@deadmkt);
     }
 
-    spec get_beneficiary(nft_id: u64): address {
-        aborts_if !exists<NFTRegistry>(@deadmkt);
-    }
-
     spec get_trustee_pubkey(nft_id: u64): vector<u8> {
         aborts_if !exists<NFTRegistry>(@deadmkt);
     }
@@ -167,14 +153,6 @@ spec deadmkt::nft {
 
     spec get_trustee_nft_id(addr: address): (bool, u64) {
         // Never aborts -- returns default tuple if not found
-    }
-
-    spec is_burn_requested(nft_id: u64): bool {
-        aborts_if !exists<NFTRegistry>(@deadmkt);
-    }
-
-    spec get_burn_request_batch(nft_id: u64): u64 {
-        aborts_if !exists<NFTRegistry>(@deadmkt);
     }
 
     spec get_sponsor(nft_id: u64): address {

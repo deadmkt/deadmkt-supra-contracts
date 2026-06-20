@@ -1,17 +1,21 @@
 /// DeadMKT NFT -- Standalone identity primitive
 ///
-/// Creates soulbound Trustee + transferable Beneficiary NFT pairs.
-/// The pair establishes a trust-separated identity:
-///   - Trustee: holds the Ed25519 private key, operates the node
-///   - Beneficiary: receives all funds, controls withdrawal
-///   - Sponsor (NEW): capital provider; receives the mint-fee refund on burn
+/// Mints a single soulbound Trustee NFT per operator (DMKT14: the
+/// transferable Beneficiary NFT was removed). Identity roles:
+///   - Trustee: holds the Ed25519 private key, operates the node, signs
+///     every fund-exit path, and is the on-chain owner of the NFT.
+///   - Sponsor: capital provider (an address, not an NFT); receives the
+///     mint-fee refund on burn. Stored immutably at mint.
+///   - Payout: where trading yield + exit proceeds go. NOT stored on-chain;
+///     supplied per-call as a `recipient` argument by the node from its
+///     config (see exits.move / tokens.move).
 ///
-/// Three-role model + linear time-decay refund + bootstrap lockout +
-/// last-NFT carve-out are implemented in exits.move (the burn orchestrator).
-/// This module is the state + lookup layer; exits.move is the active layer.
+/// Linear time-decay refund + bootstrap lockout + last-NFT carve-out are
+/// implemented in exits.move (the burn orchestrator). This module is the
+/// state + lookup layer; exits.move is the active layer.
 ///
 /// FRIENDS: deadmkt::escrow (record_deregistration),
-///          deadmkt::exits  (set_burn_requested / destroy_pair)
+///          deadmkt::exits  (destroy_trustee_nft)
 module deadmkt::nft {
 
     // ================================================================
@@ -26,7 +30,6 @@ module deadmkt::nft {
     use supra_framework::event;
     use supra_framework::coin;
     use supra_framework::supra_coin::SupraCoin;
-    use supra_framework::object;
 
     use aptos_std::table::{Self, Table};
 
@@ -56,7 +59,6 @@ module deadmkt::nft {
     const E_PENDING_TRANSFER_EXISTS: u64 = 14;
     const E_BURN_COOLDOWN: u64 = 15;            // R51: burn_cooldown_seconds not elapsed since deregistration
     const E_INVALID_SPONSOR: u64 = 17;          // sponsor == @0x0 not allowed
-    const E_BURN_ALREADY_REQUESTED: u64 = 18;   // set_burn_requested called twice
 
     // ================================================================
     // Constants
@@ -72,15 +74,13 @@ module deadmkt::nft {
     // Resources -- module level (stored at @deadmkt)
     // ================================================================
 
-    /// Global NFT registry tracking all minted pairs.
+    /// Global NFT registry tracking all minted trustee NFTs.
     struct NFTRegistry has key {
         next_id: u64,
         trustee_nfts: Table<u64, address>,       // nft_id -> trustee address
-        beneficiary_nfts: Table<u64, address>,    // nft_id -> BeneficiaryNFT object address
         burned: Table<u64, bool>,                 // nft_id -> true if burned
         deregistered_at: Table<u64, u64>,         // R51: nft_id -> timestamp of last deregister_trader
         sponsors: Table<u64, address>,            // nft_id -> sponsor address (immutable post-mint)
-        burn_requested_at: Table<u64, u64>,       // nft_id -> batch number; membership == burn requested
         cohort_started_at: u64,                   // timestamp of last N: 0 -> 1 transition (bootstrap lockout source)
         total_minted: u64,                        // Only incremented, never decremented
     }
@@ -109,24 +109,13 @@ module deadmkt::nft {
     }
 
     // ================================================================
-    // Resources -- per-object (stored at BeneficiaryNFT object address)
-    // ================================================================
-
-    /// Transferable NFT held by the beneficiary. Has `store` = object-transferable.
-    struct BeneficiaryNFT has key, store {
-        id: u64,
-        created_at: u64,
-    }
-
-    // ================================================================
     // Events
     // ================================================================
 
     #[event]
-    struct NFTPairMinted has drop, store {
+    struct TrusteeNftMinted has drop, store {
         nft_id: u64,
         trustee: address,
-        beneficiary: address,
         sponsor: address,
         ed25519_pubkey: vector<u8>,
         mint_fee_paid: u64,             // ops_treasury fee at the moment of mint
@@ -164,11 +153,9 @@ module deadmkt::nft {
         move_to(deployer, NFTRegistry {
             next_id: 1,
             trustee_nfts: table::new(),
-            beneficiary_nfts: table::new(),
             burned: table::new(),
             deregistered_at: table::new(),
             sponsors: table::new(),
-            burn_requested_at: table::new(),
             cohort_started_at: 0,           // set on first 0 -> 1 mint
             total_minted: 0,
         });
@@ -183,11 +170,12 @@ module deadmkt::nft {
     // Entry functions
     // ================================================================
 
-    /// Mint a Trustee + Beneficiary NFT pair.
+    /// Mint a single soulbound Trustee NFT.
     ///
-    /// The trustee provides their Ed25519 public key (used for order signing),
-    /// designates a beneficiary address that receives the BeneficiaryNFT, and
-    /// designates a sponsor address that will receive the mint-fee refund on burn.
+    /// The trustee provides their Ed25519 public key (used for order signing)
+    /// and designates a sponsor address that will receive the mint-fee refund
+    /// on burn. There is no beneficiary NFT (DMKT14): trading yield + exit
+    /// proceeds flow to a `recipient` address supplied per-call by the node.
     ///
     /// The mint_fee SUPRA is withdrawn from the trustee at mint time and forwarded
     /// to ops_treasury for later refund or operational spend.
@@ -197,10 +185,9 @@ module deadmkt::nft {
     ///
     /// After minting, the trustee must separately call escrow::register_trader()
     /// to begin trading on DeadMKT.
-    public entry fun mint_pair(
+    public entry fun mint_trustee_nft(
         trustee: &signer,
         ed25519_pubkey: vector<u8>,
-        beneficiary: address,
         sponsor: address,
     ) acquires NFTRegistry {
         let trustee_addr = signer::address_of(trustee);
@@ -261,35 +248,16 @@ module deadmkt::nft {
             created_at: now,
         });
 
-        // --- Create BeneficiaryNFT (as transferable object) ---
-
-        let constructor_ref = object::create_object(trustee_addr);
-        let obj_signer = object::generate_signer(&constructor_ref);
-        let obj_addr = signer::address_of(&obj_signer);
-
-        move_to(&obj_signer, BeneficiaryNFT {
-            id: nft_id,
-            created_at: now,
-        });
-
-        let transfer_ref = object::generate_transfer_ref(&constructor_ref);
-        object::enable_ungated_transfer(&transfer_ref);
-
-        let obj = object::address_to_object<BeneficiaryNFT>(obj_addr);
-        object::transfer(trustee, obj, beneficiary);
-
         // --- Registry entries ---
 
         table::add(&mut registry.trustee_nfts, nft_id, trustee_addr);
-        table::add(&mut registry.beneficiary_nfts, nft_id, obj_addr);
         table::add(&mut registry.sponsors, nft_id, sponsor);
 
         // --- Event ---
 
-        event::emit(NFTPairMinted {
+        event::emit(TrusteeNftMinted {
             nft_id,
             trustee: trustee_addr,
-            beneficiary,
             sponsor,
             ed25519_pubkey,
             mint_fee_paid: mint_fee,
@@ -385,22 +353,11 @@ module deadmkt::nft {
     // Friend functions -- called by exits.move (burn orchestrator)
     // ================================================================
 
-    /// Mark an NFT as having an outstanding burn request.
-    /// Idempotency: caller (exits.move) should assert !is_burn_requested first.
-    public(friend) fun set_burn_requested(nft_id: u64, batch: u64) acquires NFTRegistry {
-        let registry = borrow_global_mut<NFTRegistry>(@deadmkt);
-        assert!(
-            !table::contains(&registry.burn_requested_at, nft_id),
-            error::invalid_state(E_BURN_ALREADY_REQUESTED)
-        );
-        table::add(&mut registry.burn_requested_at, nft_id, batch);
-    }
-
-    /// Destroy both NFTs and mark the pair as burned.
+    /// Destroy the trustee NFT and mark it burned.
     /// Pre-condition: caller already ran tokens::burn_to_supra_for_exit +
     /// escrow::deregister_for_exit, so escrow + token state are clean.
     /// R58 fund-safety is absorbed by call ordering -- no separate check here.
-    public(friend) fun destroy_pair(nft_id: u64) acquires NFTRegistry, TrusteeNFT, BeneficiaryNFT {
+    public(friend) fun destroy_trustee_nft(nft_id: u64) acquires NFTRegistry, TrusteeNFT {
         let registry = borrow_global_mut<NFTRegistry>(@deadmkt);
 
         assert!(
@@ -413,20 +370,11 @@ module deadmkt::nft {
         );
 
         let trustee_addr = *table::borrow(&registry.trustee_nfts, nft_id);
-        let obj_addr = *table::borrow(&registry.beneficiary_nfts, nft_id);
 
         let TrusteeNFT { id: _, ed25519_pubkey: _, created_at: _ } =
             move_from<TrusteeNFT>(trustee_addr);
 
-        let BeneficiaryNFT { id: _, created_at: _ } =
-            move_from<BeneficiaryNFT>(obj_addr);
-
         table::add(&mut registry.burned, nft_id, true);
-
-        // Clear burn-request flag (the request is now consumed).
-        if (table::contains(&registry.burn_requested_at, nft_id)) {
-            table::remove(&mut registry.burn_requested_at, nft_id);
-        };
     }
 
     // ================================================================
@@ -450,20 +398,6 @@ module deadmkt::nft {
     // ================================================================
     // View functions
     // ================================================================
-
-    // Get the current beneficiary (owner of the BeneficiaryNFT object).
-    // Follows transfers automatically.
-    #[view]
-    public fun get_beneficiary(nft_id: u64): address acquires NFTRegistry {
-        let registry = borrow_global<NFTRegistry>(@deadmkt);
-        assert!(
-            table::contains(&registry.beneficiary_nfts, nft_id),
-            error::not_found(E_NFT_NOT_FOUND)
-        );
-        let obj_addr = *table::borrow(&registry.beneficiary_nfts, nft_id);
-        let obj = object::address_to_object<BeneficiaryNFT>(obj_addr);
-        object::owner(obj)
-    }
 
     // Get the Ed25519 public key registered for a trustee's NFT.
     // Aborts if NFT has been burned (TrusteeNFT resource destroyed).
@@ -531,24 +465,6 @@ module deadmkt::nft {
         };
         let nft = borrow_global<TrusteeNFT>(addr);
         (true, nft.id)
-    }
-
-    // True if an NFT has an outstanding burn request.
-    #[view]
-    public fun is_burn_requested(nft_id: u64): bool acquires NFTRegistry {
-        let registry = borrow_global<NFTRegistry>(@deadmkt);
-        table::contains(&registry.burn_requested_at, nft_id)
-    }
-
-    // Batch number at which the burn was requested (0 if not requested).
-    #[view]
-    public fun get_burn_request_batch(nft_id: u64): u64 acquires NFTRegistry {
-        let registry = borrow_global<NFTRegistry>(@deadmkt);
-        if (table::contains(&registry.burn_requested_at, nft_id)) {
-            *table::borrow(&registry.burn_requested_at, nft_id)
-        } else {
-            0
-        }
     }
 
     // Sponsor address for an NFT (capital provider; receives burn refund).

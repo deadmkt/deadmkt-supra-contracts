@@ -87,12 +87,12 @@ spec deadmkt::escrow {
     // decrement). See HEARTBEAT_SCOPE.md.
     // ================================================================
 
-    spec deregister_trader(beneficiary: &signer, nft_id: u64) {
-        let beneficiary_addr = signer::address_of(beneficiary);
+    spec deregister_trader(caller: &signer, nft_id: u64) {
+        let caller_addr = signer::address_of(caller);
         let trustee_addr = nft::get_trustee_address(nft_id);
 
-        aborts_if nft::get_beneficiary(nft_id) != beneficiary_addr
-            with std::error::permission_denied(E_NOT_BENEFICIARY);
+        aborts_if nft::get_trustee_address(nft_id) != caller_addr
+            with std::error::permission_denied(E_NOT_TRUSTEE);
 
         // WithdrawalConfig destroyed -- trustee is no longer registered
         ensures !exists<WithdrawalConfig>(trustee_addr);
@@ -134,14 +134,14 @@ spec deadmkt::escrow {
 
     // DMKT9: Simplified -- no token/amount params. Just starts grace clock.
     spec request_rushed_withdrawal(
-        beneficiary: &signer,
+        caller: &signer,
         nft_id: u64,
     ) {
-        let beneficiary_addr = signer::address_of(beneficiary);
+        let caller_addr = signer::address_of(caller);
         let trustee_addr = nft::get_trustee_address(nft_id);
 
-        aborts_if nft::get_beneficiary(nft_id) != beneficiary_addr
-            with std::error::permission_denied(E_NOT_BENEFICIARY);
+        aborts_if nft::get_trustee_address(nft_id) != caller_addr
+            with std::error::permission_denied(E_NOT_TRUSTEE);
         aborts_if !exists<WithdrawalConfig>(trustee_addr);
 
         // Mutual exclusion & uniqueness
@@ -167,12 +167,12 @@ spec deadmkt::escrow {
     // No balance change. pending_rushed cleared.
     // ================================================================
 
-    spec cancel_rushed_withdrawal(beneficiary: &signer, nft_id: u64) {
-        let beneficiary_addr = signer::address_of(beneficiary);
+    spec cancel_rushed_withdrawal(caller: &signer, nft_id: u64) {
+        let caller_addr = signer::address_of(caller);
         let trustee_addr = nft::get_trustee_address(nft_id);
 
-        aborts_if nft::get_beneficiary(nft_id) != beneficiary_addr
-            with std::error::permission_denied(E_NOT_BENEFICIARY);
+        aborts_if nft::get_trustee_address(nft_id) != caller_addr
+            with std::error::permission_denied(E_NOT_TRUSTEE);
         aborts_if !exists<WithdrawalConfig>(trustee_addr);
         aborts_if option::is_none(global<WithdrawalConfig>(trustee_addr).pending_rushed)
             with std::error::not_found(E_NO_PENDING_WITHDRAWAL);
@@ -187,12 +187,12 @@ spec deadmkt::escrow {
     // Cannot start if already started.
     // ================================================================
 
-    spec start_holding_period(beneficiary: &signer, nft_id: u64) {
-        let beneficiary_addr = signer::address_of(beneficiary);
+    spec start_holding_period(caller: &signer, nft_id: u64) {
+        let caller_addr = signer::address_of(caller);
         let trustee_addr = nft::get_trustee_address(nft_id);
 
-        aborts_if nft::get_beneficiary(nft_id) != beneficiary_addr
-            with std::error::permission_denied(E_NOT_BENEFICIARY);
+        aborts_if nft::get_trustee_address(nft_id) != caller_addr
+            with std::error::permission_denied(E_NOT_TRUSTEE);
         aborts_if !exists<WithdrawalConfig>(trustee_addr);
         aborts_if global<WithdrawalConfig>(trustee_addr).holding_period_started
             with std::error::invalid_state(E_HOLDING_PERIOD_ACTIVE);
@@ -209,12 +209,12 @@ spec deadmkt::escrow {
     // Cannot cancel after expiry. Cannot cancel if not started.
     // ================================================================
 
-    spec cancel_holding_period(beneficiary: &signer, nft_id: u64) {
-        let beneficiary_addr = signer::address_of(beneficiary);
+    spec cancel_holding_period(caller: &signer, nft_id: u64) {
+        let caller_addr = signer::address_of(caller);
         let trustee_addr = nft::get_trustee_address(nft_id);
 
-        aborts_if nft::get_beneficiary(nft_id) != beneficiary_addr
-            with std::error::permission_denied(E_NOT_BENEFICIARY);
+        aborts_if nft::get_trustee_address(nft_id) != caller_addr
+            with std::error::permission_denied(E_NOT_TRUSTEE);
         aborts_if !exists<WithdrawalConfig>(trustee_addr);
         aborts_if !global<WithdrawalConfig>(trustee_addr).holding_period_started
             with std::error::invalid_state(E_NO_HOLDING_PERIOD);

@@ -1,9 +1,8 @@
 // exits.move -- Unit Tests
 //
-// Covers:
-//   - request_burn_pair happy path + abort paths
+// Covers (DMKT14: single-call burn_trustee_nft, no request step, no beneficiary):
 //   - bootstrap lockout (blocks during window, clears at 24h)
-//   - execute_burn_pair full flow (carve-out, decay refund, refund routing)
+//   - burn_trustee_nft full flow (carve-out, decay refund, refund routing)
 //   - R51 burn cooldown carry-forward
 //   - Last-NFT carve-out (refund = entire treasury balance)
 //   - Decay formula at concrete tenure values
@@ -113,13 +112,16 @@ module deadmkt::exits_tests {
     }
 
     /// Mint a fresh trader without escrow registration. Returns nft_id.
+    /// recipient_addr is the payout/recipient address used by tests when
+    /// calling burn_trustee_nft (DMKT14 dropped the beneficiary NFT, so this
+    /// is now just a funded address tests can route exit proceeds to).
     fun mint_only(
-        trustee: &signer, pubkey_seed: u8, beneficiary_addr: address,
+        trustee: &signer, pubkey_seed: u8, recipient_addr: address,
     ): u64 acquires TestMintCap {
         let trustee_addr = signer::address_of(trustee);
         fund_account(trustee_addr, TRUSTEE_FUNDING);
-        fund_account(beneficiary_addr, 0);
-        nft::mint_pair(trustee, dummy_pubkey(pubkey_seed), beneficiary_addr, trustee_addr);
+        fund_account(recipient_addr, 0);
+        nft::mint_trustee_nft(trustee, dummy_pubkey(pubkey_seed), trustee_addr);
         let (_, nft_id) = nft::get_trustee_nft_id(trustee_addr);
         nft_id
     }
@@ -131,9 +133,9 @@ module deadmkt::exits_tests {
     /// pool_config::record_heartbeat_for_test to mirror that increment without
     /// needing fungible-asset deposits in the fixture.
     fun mint_and_register(
-        trustee: &signer, pubkey_seed: u8, beneficiary_addr: address,
+        trustee: &signer, pubkey_seed: u8, recipient_addr: address,
     ): u64 acquires TestMintCap {
-        let nft_id = mint_only(trustee, pubkey_seed, beneficiary_addr);
+        let nft_id = mint_only(trustee, pubkey_seed, recipient_addr);
         escrow::register_trader(trustee, nft_id, 30, true);
         pool_config::record_heartbeat_for_test(nft_id);
         nft_id
@@ -153,54 +155,38 @@ module deadmkt::exits_tests {
         assert!(exits::is_bootstrap_locked(), 102);
     }
 
-    // ================================================================
-    // T2: request_burn_pair happy path
-    // ================================================================
-
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1, beneficiary = @0xA2)]
-    fun test_t2_request_burn_happy(
-        framework: &signer, deployer: &signer, trustee: &signer, beneficiary: &signer,
-    ) acquires TestMintCap {
-        setup_test(framework, deployer);
-        let nft_id = mint_only(trustee, 0xAA, signer::address_of(beneficiary));
-        assert!(!nft::is_burn_requested(nft_id), 200);
-
-        exits::request_burn_pair(beneficiary, nft_id);
-
-        assert!(nft::is_burn_requested(nft_id), 201);
-    }
+    // removed (DMKT14): test_t2_request_burn_happy -- request step + is_burn_requested
+    //   state no longer exist (two-step burn collapsed into burn_trustee_nft).
+    // removed (DMKT14): test_t3_request_twice_aborts -- E_ALREADY_BURNING / request
+    //   step removed; there is no double-request state to abort on.
 
     // ================================================================
-    // T3: request twice aborts
-    // ================================================================
-
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1, beneficiary = @0xA2)]
-    #[expected_failure(abort_code = 0x30002, location = deadmkt::exits)]
-    fun test_t3_request_twice_aborts(
-        framework: &signer, deployer: &signer, trustee: &signer, beneficiary: &signer,
-    ) acquires TestMintCap {
-        setup_test(framework, deployer);
-        let nft_id = mint_only(trustee, 0xAA, signer::address_of(beneficiary));
-        exits::request_burn_pair(beneficiary, nft_id);
-        exits::request_burn_pair(beneficiary, nft_id);
-    }
-
-    // ================================================================
-    // T4: request from non-beneficiary aborts
+    // T4: burn as non-trustee while NFT still active aborts
+    //
+    // DMKT14: the old "request from non-beneficiary" case maps cleanly onto
+    // "burn as non-trustee while is_active==true -> E_NOT_TRUSTEE_OR_INACTIVE".
+    // The attacker is neither the trustee nor a valid fallback caller (the
+    // trustee is still active), so burn_trustee_nft must reject them.
     // ================================================================
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1, beneficiary = @0xA2, attacker = @0xC1)]
-    #[expected_failure(abort_code = 0x50001, location = deadmkt::exits)]
-    fun test_t4_request_non_beneficiary_aborts(
+    #[expected_failure(abort_code = 0x50005, location = deadmkt::exits)]
+    fun test_t4_burn_non_trustee_active_aborts(
         framework: &signer, deployer: &signer, trustee: &signer, beneficiary: &signer, attacker: &signer,
     ) acquires TestMintCap {
         setup_test(framework, deployer);
-        let nft_id = mint_only(trustee, 0xAA, signer::address_of(beneficiary));
+        // mint_and_register so the trustee is active (is_active==true), which
+        // forces the non-trustee caller down the rejected fallback branch.
+        let nft_id = mint_and_register(trustee, 0xAA, signer::address_of(beneficiary));
+        // Clear bootstrap lockout so the path-determination check (not the
+        // lockout) is what aborts.
+        advance_time(framework, BOOTSTRAP_GRACE_SECS + 1);
         let attacker_addr = signer::address_of(attacker);
         if (!account::exists_at(attacker_addr)) {
             account::create_account_for_test(attacker_addr);
         };
-        exits::request_burn_pair(attacker, nft_id);
+        // Caller != trustee and trustee still active -> E_NOT_TRUSTEE_OR_INACTIVE (0x50005).
+        exits::burn_trustee_nft(attacker, nft_id, attacker_addr);
     }
 
     // ================================================================
@@ -248,13 +234,13 @@ module deadmkt::exits_tests {
     }
 
     // ================================================================
-    // T8: execute_burn_pair happy path (single NFT after lockout clears)
+    // T8: burn_trustee_nft happy path (single NFT after lockout clears)
     //
     // N=1 -> carve-out fires -> refund = treasury_balance
     // ================================================================
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1, beneficiary = @0xA2)]
-    fun test_t8_execute_burn_pair_happy_single_nft(
+    fun test_t8_burn_trustee_nft_happy_single_nft(
         framework: &signer, deployer: &signer, trustee: &signer, beneficiary: &signer,
     ) acquires TestMintCap {
         setup_test(framework, deployer);
@@ -272,8 +258,8 @@ module deadmkt::exits_tests {
         // Sponsor (= trustee) balance before the burn.
         let sponsor_balance_before = coin::balance<SupraCoin>(trustee_addr);
 
-        exits::request_burn_pair(beneficiary, nft_id);
-        exits::execute_burn_pair(trustee, nft_id);
+        // DMKT14: single call; recipient = beneficiary addr (payout target).
+        exits::burn_trustee_nft(trustee, nft_id, signer::address_of(beneficiary));
 
         // NFT destroyed.
         assert!(nft::is_burned(nft_id), 802);
@@ -293,17 +279,15 @@ module deadmkt::exits_tests {
 
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1, beneficiary = @0xA2)]
     #[expected_failure(abort_code = 0x50007, location = deadmkt::exits)]
-    fun test_t9_execute_blocked_during_lockout(
+    fun test_t9_burn_blocked_during_lockout(
         framework: &signer, deployer: &signer, trustee: &signer, beneficiary: &signer,
     ) acquires TestMintCap {
         setup_test(framework, deployer);
         let nft_id = mint_and_register(trustee, 0xAA, signer::address_of(beneficiary));
 
         // Stay inside the bootstrap window (no time advance) and N=1<5.
-        exits::request_burn_pair(beneficiary, nft_id);
-
         // Should abort with E_BOOTSTRAP_LOCKOUT (0x50007 -- permission_denied(7)).
-        exits::execute_burn_pair(trustee, nft_id);
+        exits::burn_trustee_nft(trustee, nft_id, signer::address_of(beneficiary));
     }
 
     // ================================================================
@@ -319,7 +303,7 @@ module deadmkt::exits_tests {
         beneficiary = @0xB1,
     )]
     #[expected_failure(abort_code = 0x50006, location = deadmkt::exits)]
-    fun test_t10_execute_blocked_by_r51_cooldown(
+    fun test_t10_burn_blocked_by_r51_cooldown(
         framework: &signer, deployer: &signer,
         t1: &signer, t2: &signer, t3: &signer, t4: &signer, t5: &signer,
         beneficiary: &signer,
@@ -339,14 +323,13 @@ module deadmkt::exits_tests {
         advance_time(framework, BOOTSTRAP_GRACE_SECS + 1);
         assert!(!exits::is_bootstrap_locked(), 1000);
 
-        // Beneficiary deregisters NFT 1 -> records dereg timestamp.
-        // (Same beneficiary for all 5; nft1 is t1's NFT.)
-        escrow::deregister_trader(beneficiary, nft1);
+        // Trustee t1 deregisters its own NFT -> records dereg timestamp.
+        // (deregister_trader requires caller == trustee.)
+        escrow::deregister_trader(t1, nft1);
         assert!(nft::was_deregistered(nft1), 1001);
 
-        // Request + try execute well before the 1-hour cooldown elapses.
-        exits::request_burn_pair(beneficiary, nft1);
-        exits::execute_burn_pair(t1, nft1);
+        // Try to burn well before the 1-hour cooldown elapses.
+        exits::burn_trustee_nft(t1, nft1, ben_addr);
         // ^^^ aborts E_BURN_COOLDOWN (0x50006).
     }
 
@@ -386,8 +369,7 @@ module deadmkt::exits_tests {
 
         let sponsor_balance_before = coin::balance<SupraCoin>(t1_addr);
 
-        exits::request_burn_pair(beneficiary, nft1);
-        exits::execute_burn_pair(t1, nft1);
+        exits::burn_trustee_nft(t1, nft1, ben_addr);
 
         // rev5: nominal starts at max_refund = mint_fee * 9500 / 10_000 = 950 SUPRA,
         // then decays. Expected nominal at day 15:
@@ -446,16 +428,12 @@ module deadmkt::exits_tests {
         // below mint_fee but pro_rata is also tracking down -- refund will
         // still be < 1000. Exact math is checked in T11/T13; here we focus
         // on the carve-out + N tracking.
-        exits::request_burn_pair(beneficiary, nft1);
-        exits::execute_burn_pair(t1, nft1);
+        exits::burn_trustee_nft(t1, nft1, ben_addr);
         assert!(pool_config::get_live_nft_count() == 4, 1201);
 
-        exits::request_burn_pair(beneficiary, nft2);
-        exits::execute_burn_pair(t2, nft2);
-        exits::request_burn_pair(beneficiary, nft3);
-        exits::execute_burn_pair(t3, nft3);
-        exits::request_burn_pair(beneficiary, nft4);
-        exits::execute_burn_pair(t4, nft4);
+        exits::burn_trustee_nft(t2, nft2, ben_addr);
+        exits::burn_trustee_nft(t3, nft3, ben_addr);
+        exits::burn_trustee_nft(t4, nft4, ben_addr);
 
         // After 4 burns: N=1. Treasury amount depends on the decay/pro_rata
         // path actually taken (which depends on time since mint). The carve-
@@ -467,8 +445,7 @@ module deadmkt::exits_tests {
         let t5_balance_before = coin::balance<SupraCoin>(t5_addr);
 
         // Last burn: N_before=1 carve-out fires -> refund = entire treasury.
-        exits::request_burn_pair(beneficiary, nft5);
-        exits::execute_burn_pair(t5, nft5);
+        exits::burn_trustee_nft(t5, nft5, ben_addr);
 
         let t5_balance_after = coin::balance<SupraCoin>(t5_addr);
         let received = t5_balance_after - t5_balance_before;
@@ -513,8 +490,7 @@ module deadmkt::exits_tests {
 
         let t1_addr = signer::address_of(t1);
         let sponsor_before = coin::balance<SupraCoin>(t1_addr);
-        exits::request_burn_pair(beneficiary, nft1);
-        exits::execute_burn_pair(t1, nft1);
+        exits::burn_trustee_nft(t1, nft1, ben_addr);
         let actual = coin::balance<SupraCoin>(t1_addr) - sponsor_before;
         assert!(actual == previewed, 1301);
     }
@@ -563,8 +539,7 @@ module deadmkt::exits_tests {
         let t6_addr = signer::address_of(t6);
         let sponsor_before = coin::balance<SupraCoin>(t6_addr);
 
-        exits::request_burn_pair(beneficiary, nft6);
-        exits::execute_burn_pair(t6, nft6);
+        exits::burn_trustee_nft(t6, nft6, ben_addr);
 
         let actual = coin::balance<SupraCoin>(t6_addr) - sponsor_before;
         // Exact cap: 1000 * 9500 / 10_000 = 950 SUPRA = 95_000_000_000 raw.
@@ -578,14 +553,13 @@ module deadmkt::exits_tests {
     }
 
     // ================================================================
-    // T15: rev6 pending-mint guard blocks execute_burn_pair
+    // T15: rev6 pending-mint guard blocks burn_trustee_nft
     //
     // Scenario: trustee minted NFT + triggered first-mint (SUPRA sits in
-    // PendingMintEscrow); during the hold window the beneficiary
-    // requests burn and the trustee tries to execute. Without the rev6
-    // guard, this would orphan the PendingMintEscrow SUPRA (claim_mint
-    // would later abort inside escrow::deposit). With the guard, execute
-    // aborts with E_PENDING_MINT_ACTIVE.
+    // PendingMintEscrow); during the hold window the trustee tries to burn.
+    // Without the rev6 guard, this would orphan the PendingMintEscrow SUPRA
+    // (claim_mint would later abort inside escrow::deposit). With the guard,
+    // burn_trustee_nft aborts with E_PENDING_MINT_ACTIVE.
     //
     // Uses tokens::set_pending_mint_for_test to poke pending_mint state
     // without staging the dVRF + Treasury flow.
@@ -624,14 +598,13 @@ module deadmkt::exits_tests {
         );
         assert!(tokens::has_pending_mint(signer::address_of(t1)), 1500);
 
-        exits::request_burn_pair(beneficiary, nft1);
         // rev6 guard: aborts with E_PENDING_MINT_ACTIVE
         // (error::invalid_state = 0x3, code 9 -> 0x30009)
-        exits::execute_burn_pair(t1, nft1);
+        exits::burn_trustee_nft(t1, nft1, ben_addr);
     }
 
     // ================================================================
-    // T16: clearing the pending mint unblocks execute_burn_pair (rev6)
+    // T16: clearing the pending mint unblocks burn_trustee_nft (rev6)
     // ================================================================
 
     #[test(
@@ -666,8 +639,7 @@ module deadmkt::exits_tests {
         tokens::clear_pending_mint_for_test(t1_addr);
         assert!(!tokens::has_pending_mint(t1_addr), 1601);
 
-        exits::request_burn_pair(beneficiary, nft1);
-        exits::execute_burn_pair(t1, nft1);
+        exits::burn_trustee_nft(t1, nft1, ben_addr);
         assert!(nft::is_burned(nft1), 1602);
     }
 }
