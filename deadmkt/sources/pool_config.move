@@ -26,6 +26,7 @@ module deadmkt::pool_config {
 
     friend deadmkt::escrow;
     friend deadmkt::settlement;
+    friend deadmkt::exits;
 
     // ================================================================
     // Error codes (SPEC-aligned)
@@ -52,6 +53,7 @@ module deadmkt::pool_config {
     const E_TIMEOUT_TOO_SHORT: u64 = 19;
     const E_INTERVAL_TOO_HIGH: u64 = 20;
     const E_MIN_TRADE_ZERO: u64 = 21;
+    const E_LIVE_COUNT_UNDERFLOW: u64 = 22;     // invariant guard: live_nft_count underflow / positivity
 
     // ================================================================
     // Constants
@@ -321,12 +323,18 @@ module deadmkt::pool_config {
             anchor_batch_id: 0,
         });
 
+        // PC1 (2026-05-22): init_module defaults now reflect mainnet
+        // production targets. Previous values (1300/1800/800/10) were
+        // placeholders that every deploy overrode via update_pool_sizing.
+        // The production target is target=320 (pools split around 440-trustee
+        // mark, merge below 200), with a 2-batch cooldown for quicker
+        // re-sharding.
         move_to(deployer, PoolConfig {
             num_pools: 1,
-            target_pool_size: 1300,
-            split_threshold: 1800,
-            merge_threshold: 800,
-            adjustment_cooldown: 10,
+            target_pool_size: 320,
+            split_threshold: 440,
+            merge_threshold: 200,
+            adjustment_cooldown: 2,
             last_adjustment_batch: 0,
             live_nft_count: 0,
             has_pending_adjustment: false,
@@ -351,10 +359,15 @@ module deadmkt::pool_config {
             records: table::new(),
         });
 
+        // PC1: timeout_batches bumped from 50 to 500 to match the
+        // production-target heartbeat window used in every DMKT12+ deploy.
+        // recommended_interval stays at 10 per the PC1 spec (the runbook
+        // bumps it to 100 post-deploy; spec didn't mandate the init
+        // change). Invariant: timeout >= 2 * interval (500 >= 20, OK).
         move_to(deployer, HeartbeatRegistry {
             heartbeats: table::new(),
             active_nfts: vector::empty(),
-            timeout_batches: 50,
+            timeout_batches: 500,
             recommended_interval: 10,
             sweep_cursor: 0,
             sweep_batch_size: 50,
@@ -869,7 +882,7 @@ module deadmkt::pool_config {
         // Do not read before the decrement below.
         if (dead_count > 0) {
             let pool = borrow_global_mut<PoolConfig>(@deadmkt);
-            assert!(pool.live_nft_count >= dead_count, 0);
+            assert!(pool.live_nft_count >= dead_count, error::invalid_state(E_LIVE_COUNT_UNDERFLOW));
             pool.live_nft_count = pool.live_nft_count - dead_count;
         };
 
@@ -941,7 +954,7 @@ module deadmkt::pool_config {
 
     public(friend) fun decrement_live_nft_count() acquires PoolConfig {
         let pool = borrow_global_mut<PoolConfig>(@deadmkt);
-        assert!(pool.live_nft_count > 0, 0);
+        assert!(pool.live_nft_count > 0, error::invalid_state(E_LIVE_COUNT_UNDERFLOW));
         pool.live_nft_count = pool.live_nft_count - 1;
     }
 
@@ -986,7 +999,7 @@ module deadmkt::pool_config {
             };
             // Decrement count -- this NFT was still alive in the registry
             let pool = borrow_global_mut<PoolConfig>(@deadmkt);
-            assert!(pool.live_nft_count > 0, 0);
+            assert!(pool.live_nft_count > 0, error::invalid_state(E_LIVE_COUNT_UNDERFLOW));
             pool.live_nft_count = pool.live_nft_count - 1;
         };
         // If not in registry (already reaped), do nothing.
@@ -1391,6 +1404,17 @@ module deadmkt::pool_config {
     }
 
     #[test_only]
+    /// Test helper: bump live_nft_count for a freshly registered trader
+    /// without depositing tokens / sending a real heartbeat first.
+    /// Mirrors the side effect of pool_config::record_heartbeat for nft_id's
+    /// first heartbeat (increment_live_nft_count + create Heartbeats entry).
+    public fun record_heartbeat_for_test(nft_id: u64)
+        acquires HeartbeatRegistry, BatchParams, BatchEpoch, PoolConfig
+    {
+        record_heartbeat(nft_id)
+    }
+
+    #[test_only]
     /// Test helper: block an NFT with given enforcement_at_batch.
     /// Bypasses friend restriction for escrow/nft test fixtures.
     public fun block_nft_for_test(
@@ -1408,5 +1432,22 @@ module deadmkt::pool_config {
             enforcement_at_batch,
             1,              // commit_count
         );
+    }
+
+    #[test_only]
+    /// Test helper: directly set num_pools + live_nft_count to exercise the
+    /// split/merge sizing logic without choreographing hundreds of heartbeats.
+    /// (The cancel_pool_adjustment tests note this was the missing primitive.)
+    public fun set_pool_state_for_test(num_pools: u64, live_nft_count: u64) acquires PoolConfig {
+        let pool = borrow_global_mut<PoolConfig>(@deadmkt);
+        pool.num_pools = num_pools;
+        pool.live_nft_count = live_nft_count;
+    }
+
+    #[test_only]
+    /// Test helper: exercise the live_nft_count underflow guard on the
+    /// deregister/decrement path (E_LIVE_COUNT_UNDERFLOW).
+    public fun decrement_live_nft_count_for_test() acquires PoolConfig {
+        decrement_live_nft_count()
     }
 }

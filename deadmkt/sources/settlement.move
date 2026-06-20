@@ -82,6 +82,7 @@ module deadmkt::settlement {
 
     /// Price precision: 8 decimal places (100_000_000)
     const PRICE_DECIMALS: u128 = 100000000;
+    const U64_MAX: u128 = 18446744073709551615;  // overflow guard: largest u64 value
 
     // ================================================================
     // Resources -- module level (stored at @deadmkt)
@@ -482,6 +483,12 @@ module deadmkt::settlement {
         // Enforce the higher of global min_trade_quantity and per-pair min_quantity.
         let global_min = pool_config::get_min_trade_quantity();
         let effective_min = if (global_min > market.min_quantity) { global_min } else { market.min_quantity };
+        // SET-2 calibration note: effective_min floors the BASE quantity only.
+        // The derived quote (fill_quantity * midpoint / 1e8, below) is NOT floored,
+        // so a matcher-valid fill at a sub-1.0 midpoint price can round quote to 0
+        // and abort E_QUOTE_AMOUNT_ZERO (clean abort, no partial swap, but wastes
+        // the gas payer's tx). Calibrate per-pair min_quantity against the lowest
+        // expected price so the smallest allowed fill still yields quote >= 1.
         assert!(fill_quantity >= effective_min, error::invalid_argument(E_QUANTITY_TOO_SMALL));
 
         let base_metadata = market.base_metadata;
@@ -502,7 +509,7 @@ module deadmkt::settlement {
         let quote_amount_128 = ((fill_quantity as u128) * settlement_price_128) / PRICE_DECIMALS;
         assert!(quote_amount_128 > 0, error::invalid_state(E_QUOTE_AMOUNT_ZERO));
         assert!(
-            quote_amount_128 <= (18446744073709551615u128), // u64::MAX
+            quote_amount_128 <= U64_MAX,
             error::invalid_state(E_QUOTE_AMOUNT_OVERFLOW)
         );
         let quote_amount = (quote_amount_128 as u64);

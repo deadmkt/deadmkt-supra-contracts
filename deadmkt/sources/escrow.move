@@ -10,7 +10,7 @@
 ///
 /// FRIENDS: deadmkt::settlement (calls transfer_between)
 /// CALLS:   deadmkt::pool_config (record_heartbeat, remove_heartbeat)
-///          deadmkt::nft (record_registration + record_deregistration -- friend)
+///          deadmkt::nft (record_deregistration -- friend)
 /// READS:   deadmkt::nft (is_trustee, get_trustee_address, get_beneficiary)
 ///          pool_config (is_blocked, is_enforcement_active -- R50/R52)
 ///
@@ -44,6 +44,7 @@ module deadmkt::escrow {
 
     friend deadmkt::settlement;
     friend deadmkt::tokens;
+    friend deadmkt::exits;
 
     // ================================================================
     // Error codes
@@ -72,6 +73,7 @@ module deadmkt::escrow {
     const E_NFT_BLOCKED: u64 = 21;              // R50: NFT in BlockedRegistry -- register/deposit rejected
     const E_INSUFFICIENT_ESCROW: u64 = 22;      // heartbeat requires at least 1 token in escrow
     const E_INSUFFICIENT_TRIPLE_BALANCE: u64 = 23; // sweep: not enough of every token
+    const E_NOT_PROTOCOL_TOKEN: u64 = 24;          // ESC-1: deposit token is not EMM/KAY/TEE
     const E_ALREADY_ACTIVE: u64 = 24;           // reactivate: node is not inactive
     const E_HOLDING_EXPIRED: u64 = 25;          // reactivate: wind-down holding period ended -- must withdraw
 
@@ -107,6 +109,17 @@ module deadmkt::escrow {
     /// so claim_all can iterate over all possible tokens.
     struct TokenRegistry has key {
         tokens: vector<address>,
+    }
+
+    /// ESC-1: the canonical EMM/KAY/TEE metadata addresses, registered once by
+    /// tokens::init_module (the tokens -> escrow friend direction; escrow cannot
+    /// import tokens -- module cycle). `deposit` rejects any token outside this
+    /// set so `known_tokens` stays a subset of {EMM,KAY,TEE}, which keeps
+    /// min_triple and the deregister empty-check correct. Empty until registered;
+    /// deposit fails open in that window, which only exists pre-init / in
+    /// token-less test setups (production always registers at deploy).
+    struct ProtocolTokenSet has key {
+        metadata: vector<address>,
     }
 
     // ================================================================
@@ -191,14 +204,10 @@ module deadmkt::escrow {
         nft_id: u64,
     }
 
-    #[event]
-    /// DMKT9: Amount per token (equal triples), tokens_withdrawn lists addresses.
-    struct WithdrawalExecuted has drop, store {
-        nft_id: u64,
-        amount_per_token: u64,
-        tokens_withdrawn: vector<address>,
-        beneficiary: address,
-    }
+    // C-NO-PT-WD (2026-05-19): WithdrawalExecuted event removed. The per-
+    // token wallet exit path (execute_rushed_withdrawal) it accompanied is
+    // gone. SUPRA-only exits emit MktBurned with reason=2 (rushed) or
+    // reason=3 (claim_all) -- see tokens.move.
 
     #[event]
     struct HoldingPeriodStarted has drop, store {
@@ -211,17 +220,9 @@ module deadmkt::escrow {
         nft_id: u64,
     }
 
-    struct ClaimEntry has store, drop, copy {
-        token: address,
-        amount: u64,
-    }
-
-    #[event]
-    struct ClaimExecuted has drop, store {
-        nft_id: u64,
-        claims: vector<ClaimEntry>,
-        beneficiary: address,
-    }
+    // C-NO-PT-WD (2026-05-19): ClaimEntry + ClaimExecuted removed alongside
+    // escrow::claim_all. SUPRA-only end-of-life exits emit MktBurned with
+    // reason=3 (see tokens.move).
 
     #[event]
     struct SettlementTransfer has drop, store {
@@ -229,15 +230,6 @@ module deadmkt::escrow {
         to_nft_id: u64,
         token: address,
         amount: u64,
-        timestamp: u64,
-    }
-
-    #[event]
-    struct ProfitSweep has drop, store {
-        nft_id: u64,
-        burn_amount_per_token: u64,
-        tokens_swept: vector<address>,
-        trustee: address,
         timestamp: u64,
     }
 
@@ -257,6 +249,25 @@ module deadmkt::escrow {
         move_to(deployer, TokenRegistry {
             tokens: vector::empty(),
         });
+
+        move_to(deployer, ProtocolTokenSet {
+            metadata: vector::empty(),
+        });
+    }
+
+    /// ESC-1: called once by tokens::init_module to record the canonical
+    /// EMM/KAY/TEE metadata addresses (tokens -> escrow friend direction).
+    /// Idempotent: rebuilds the set on each call.
+    public(friend) fun register_protocol_tokens(
+        emm: address,
+        kay: address,
+        tee: address,
+    ) acquires ProtocolTokenSet {
+        let set = borrow_global_mut<ProtocolTokenSet>(@deadmkt);
+        set.metadata = vector::empty();
+        vector::push_back(&mut set.metadata, emm);
+        vector::push_back(&mut set.metadata, kay);
+        vector::push_back(&mut set.metadata, tee);
     }
 
     // ================================================================
@@ -393,9 +404,6 @@ module deadmkt::escrow {
         // Node is not counted in pool sizing until its first heartbeat
         // (which requires escrowed capital). See HEARTBEAT_SCOPE.md.
 
-        // R58: Record active escrow in NFT registry (burn_pair guard)
-        nft::record_registration(nft_id);
-
         event::emit(TraderRegistered {
             nft_id,
             trustee: trustee_addr,
@@ -471,6 +479,81 @@ module deadmkt::escrow {
         });
     }
 
+    // Minimum EMM/KAY/TEE balance across all known tokens in `escrow` -- i.e.
+    // the largest equal triple that can be burned. Returns 0 when no tokens
+    // are known. Shared by compute_min_triple_for_exit + the two authorize_*
+    // exit paths, which all enforce the equal-triple invariant identically.
+    fun min_triple(escrow: &Escrow): u64 {
+        let len = vector::length(&escrow.known_tokens);
+        if (len == 0) {
+            return 0
+        };
+        let min_balance: u64 = 0xFFFFFFFFFFFFFFFF;
+        let i = 0;
+        while (i < len) {
+            let token_addr = *vector::borrow(&escrow.known_tokens, i);
+            let bal = if (table::contains(&escrow.balances, token_addr)) {
+                *table::borrow(&escrow.balances, token_addr)
+            } else { 0 };
+            if (bal < min_balance) { min_balance = bal; };
+            i = i + 1;
+        };
+        min_balance
+    }
+
+    /// Compute the maximum equal EMM/KAY/TEE triple available in nft_id's
+    /// escrow, with no caller authorisation. Used by tokens::burn_to_supra_for_exit
+    /// (called only from the exits orchestrator). Returns (trustee_addr, min_triple).
+    /// If no Escrow exists at the trustee address, returns (trustee_addr, 0).
+    public(friend) fun compute_min_triple_for_exit(nft_id: u64): (address, u64) acquires Escrow {
+        let trustee_addr = get_trustee_addr(nft_id);
+        if (!exists<Escrow>(trustee_addr)) {
+            return (trustee_addr, 0)
+        };
+        let escrow = borrow_global<Escrow>(trustee_addr);
+        (trustee_addr, min_triple(escrow))
+    }
+
+    /// Caller-less variant of deregister_trader used by exits::execute_burn_pair.
+    /// The orchestrator has already authorised this call (trustee path or
+    /// is_active==false fallback) and has already drained escrow + token state
+    /// via tokens::burn_to_supra_for_exit. This fn cleans up the escrow's
+    /// WithdrawalConfig + heartbeat + R51 dereg flag.
+    ///
+    /// Single decrement site: pool_config::live_nft_count drops here, via
+    /// remove_heartbeat. exits.move does NOT call decrement_live_nft_count
+    /// separately.
+    public(friend) fun deregister_for_exit(nft_id: u64) acquires WithdrawalConfig {
+        let trustee_addr = get_trustee_addr(nft_id);
+        let now = timestamp::now_seconds();
+
+        // If WithdrawalConfig was already torn down (rare race), nothing to do
+        // here -- the burn-exit flow is still progressable.
+        if (exists<WithdrawalConfig>(trustee_addr)) {
+            let WithdrawalConfig {
+                nft_id: _,
+                holding_period_days: _,
+                rushed_withdrawal_enabled: _,
+                holding_period_started: _,
+                holding_period_start_time: _,
+                holding_period_trigger: _,
+                pending_rushed: _,
+            } = move_from<WithdrawalConfig>(trustee_addr);
+        };
+
+        // Same removal sequence as deregister_trader: heartbeat (decrements
+        // live_nft_count if still present) then R51 timestamp.
+        pool_config::remove_heartbeat(nft_id);
+        nft::record_deregistration(nft_id);
+
+        event::emit(TraderDeregistered {
+            nft_id,
+            trustee: trustee_addr,
+            beneficiary: nft::get_beneficiary(nft_id),
+            timestamp: now,
+        });
+    }
+
     // ================================================================
     // Entry: Deposit
     // ================================================================
@@ -481,13 +564,25 @@ module deadmkt::escrow {
         trustee: &signer,
         token_metadata: address,
         amount: u64,
-    ) acquires EscrowVault, Escrow, TokenRegistry {
+    ) acquires EscrowVault, Escrow, TokenRegistry, ProtocolTokenSet {
         let trustee_addr = signer::address_of(trustee);
         let now = timestamp::now_seconds();
 
         assert!(nft::is_trustee(trustee_addr), error::permission_denied(E_NOT_TRUSTEE));
         assert!(exists<WithdrawalConfig>(trustee_addr), error::not_found(E_NOT_REGISTERED));
         assert!(amount > 0, error::invalid_argument(E_ZERO_AMOUNT));
+
+        // ESC-1: reject non-protocol tokens so known_tokens stays {EMM,KAY,TEE}.
+        // Fails open only until tokens::init_module registers the set (deploy-time);
+        // checked before the FA transfer so a bad token aborts cleanly.
+        {
+            let protocol = borrow_global<ProtocolTokenSet>(@deadmkt);
+            assert!(
+                vector::is_empty(&protocol.metadata) ||
+                    vector::contains(&protocol.metadata, &token_metadata),
+                error::invalid_argument(E_NOT_PROTOCOL_TOKEN)
+            );
+        };
 
         // R50: Blocked NFTs cannot receive new deposits
         {
@@ -572,99 +667,10 @@ module deadmkt::escrow {
         });
     }
 
-    /// Execute a rushed withdrawal after grace period expires.
-    /// Transfers min(requested, available) to beneficiary.
-    /// DMKT9: Execute rushed withdrawal as equal triples.
-    /// Withdraws min(all token balances) of each token to beneficiary wallet.
-    /// Amount determined at execution time -- may differ from request time
-    /// if trustee moved funds during grace period.
-    public fun execute_rushed_withdrawal(
-        beneficiary: &signer,
-        nft_id: u64,
-    ) acquires EscrowVault, Escrow, WithdrawalConfig {
-        let beneficiary_addr = signer::address_of(beneficiary);
-
-        assert!(
-            nft::get_beneficiary(nft_id) == beneficiary_addr,
-            error::permission_denied(E_NOT_BENEFICIARY)
-        );
-
-        let trustee_addr = get_trustee_addr(nft_id);
-        let config = borrow_global_mut<WithdrawalConfig>(trustee_addr);
-
-        assert!(
-            option::is_some(&config.pending_rushed),
-            error::not_found(E_NO_PENDING_WITHDRAWAL)
-        );
-
-        let rushed = *option::borrow(&config.pending_rushed);
-        let current_batch = pool_config::get_current_batch_id();
-        assert!(
-            current_batch >= rushed.executable_after_batch,
-            error::permission_denied(E_GRACE_NOT_MET)
-        );
-
-        // R52: Grace period freeze -- if blocked but enforcement not yet active,
-        // cannot execute withdrawal (escrow stays funded for in-flight settlements)
-        {
-            let escrow_ref = borrow_global<Escrow>(trustee_addr);
-            if (pool_config::is_blocked(escrow_ref.nft_id)) {
-                assert!(
-                    pool_config::is_enforcement_active(escrow_ref.nft_id),
-                    error::permission_denied(E_BLOCKED_GRACE_PERIOD)
-                );
-            };
-        };
-
-        // Compute min balance across all known tokens (equal triples)
-        let escrow = borrow_global_mut<Escrow>(trustee_addr);
-        let len = vector::length(&escrow.known_tokens);
-        let min_balance = 0xFFFFFFFFFFFFFFFF; // u64::MAX
-        let i = 0;
-        while (i < len) {
-            let token_addr = *vector::borrow(&escrow.known_tokens, i);
-            let bal = if (table::contains(&escrow.balances, token_addr)) {
-                *table::borrow(&escrow.balances, token_addr)
-            } else {
-                0
-            };
-            if (bal < min_balance) { min_balance = bal; };
-            i = i + 1;
-        };
-        // If no known tokens, min_balance stays at MAX -- set to 0
-        if (len == 0) { min_balance = 0; };
-
-        let actual_amount = min_balance;
-
-        // Transfer equal amount of each token to beneficiary
-        let tokens_withdrawn = vector::empty<address>();
-        if (actual_amount > 0) {
-            let vault = borrow_global<EscrowVault>(@deadmkt);
-            let vault_signer = account::create_signer_with_capability(&vault.signer_cap);
-
-            let i = 0;
-            while (i < len) {
-                let token_addr = *vector::borrow(&escrow.known_tokens, i);
-                let balance = table::borrow_mut(&mut escrow.balances, token_addr);
-                *balance = *balance - actual_amount;
-
-                let metadata_obj = object::address_to_object<Metadata>(token_addr);
-                primary_fungible_store::transfer(&vault_signer, metadata_obj, beneficiary_addr, actual_amount);
-                vector::push_back(&mut tokens_withdrawn, token_addr);
-                i = i + 1;
-            };
-        };
-
-        // Clear pending -- does NOT update last_activity_at (beneficiary action)
-        config.pending_rushed = option::none();
-
-        event::emit(WithdrawalExecuted {
-            nft_id,
-            amount_per_token: actual_amount,
-            tokens_withdrawn,
-            beneficiary: beneficiary_addr,
-        });
-    }
+    // C-NO-PT-WD (2026-05-19): execute_rushed_withdrawal removed. The per-
+    // token wallet exit path is gone -- beneficiaries exit as SUPRA via
+    // tokens::rushed_withdrawal_as_supra, which consumes the same
+    // pending_rushed state via the authorize_rushed_withdrawal friend.
 
     /// Cancel a pending rushed withdrawal.
     public entry fun cancel_rushed_withdrawal(
@@ -760,103 +766,11 @@ module deadmkt::escrow {
     // ================================================================
 
     /// Claim ALL tokens from escrow after holding period expires.
-    /// Holding period can expire via:
-    ///   a) Manual trigger: beneficiary called start_holding_period and it expired
-    ///   b) Inactivity: trustee inactive for > holding_period_days
-    ///
-    /// All tokens transferred in one tx. Config resets ONCE at the end.
-    /// (Previous per-token design had MONEY_PATH_AUDIT 5B bug -- config
-    /// reset after first token blocked subsequent claims.)
-    public fun claim_all(
-        beneficiary: &signer,
-        nft_id: u64,
-    ) acquires EscrowVault, Escrow, WithdrawalConfig {
-        let beneficiary_addr = signer::address_of(beneficiary);
-        let now = timestamp::now_seconds();
-
-        assert!(
-            nft::get_beneficiary(nft_id) == beneficiary_addr,
-            error::permission_denied(E_NOT_BENEFICIARY)
-        );
-
-        let trustee_addr = get_trustee_addr(nft_id);
-
-        // R52: Grace period freeze -- if blocked but enforcement not yet active,
-        // cannot claim (escrow stays funded for in-flight settlements)
-        {
-            let escrow_ref = borrow_global<Escrow>(trustee_addr);
-            if (pool_config::is_blocked(escrow_ref.nft_id)) {
-                assert!(
-                    pool_config::is_enforcement_active(escrow_ref.nft_id),
-                    error::permission_denied(E_BLOCKED_GRACE_PERIOD)
-                );
-            };
-        };
-
-        let config = borrow_global_mut<WithdrawalConfig>(trustee_addr);
-        let escrow = borrow_global_mut<Escrow>(trustee_addr);
-        let expiry_seconds = config.holding_period_days * SECONDS_PER_DAY;
-
-        // Check if holding period has expired via either path
-        let expired = false;
-
-        // Path A: Manual holding period
-        if (config.holding_period_started) {
-            if (now >= config.holding_period_start_time + expiry_seconds) {
-                expired = true;
-            };
-        };
-
-        // Path B: Inactivity
-        if (!expired) {
-            if (now > escrow.last_activity_at + expiry_seconds) {
-                expired = true;
-            };
-        };
-
-        assert!(expired, error::permission_denied(E_HOLDING_PERIOD_NOT_EXPIRED));
-
-        // Transfer ALL tokens with non-zero balance
-        let vault = borrow_global<EscrowVault>(@deadmkt);
-        let vault_signer = account::create_signer_with_capability(&vault.signer_cap);
-
-        let claims = vector::empty<ClaimEntry>();
-        let i = 0;
-        let len = vector::length(&escrow.known_tokens);
-
-        while (i < len) {
-            let token_addr = *vector::borrow(&escrow.known_tokens, i);
-            if (table::contains(&escrow.balances, token_addr)) {
-                let balance = table::borrow_mut(&mut escrow.balances, token_addr);
-                if (*balance > 0) {
-                    let amount = *balance;
-                    *balance = 0;
-
-                    let metadata_obj = object::address_to_object<Metadata>(token_addr);
-                    primary_fungible_store::transfer(&vault_signer, metadata_obj, beneficiary_addr, amount);
-
-                    vector::push_back(&mut claims, ClaimEntry {
-                        token: token_addr,
-                        amount,
-                    });
-                };
-            };
-            i = i + 1;
-        };
-
-        // Reset config ONCE after all transfers (MONEY_PATH_AUDIT 5B fix)
-        config.holding_period_started = false;
-        config.holding_period_trigger = TRIGGER_NONE;
-        config.pending_rushed = option::none();
-
-        // Does NOT update last_activity_at (beneficiary action)
-
-        event::emit(ClaimExecuted {
-            nft_id,
-            claims,
-            beneficiary: beneficiary_addr,
-        });
-    }
+    // C-NO-PT-WD (2026-05-19): escrow::claim_all (public fun) removed.
+    // It was already unreachable from outside Move (not entry, no in-package
+    // callers). Beneficiary end-of-life exits go through
+    // tokens::claim_all_as_supra, which consumes the same holding-period
+    // state via the authorize_claim_all friend below.
 
     /// Authorize a beneficiary claim_all and return the max burnable triple amount.
     /// Does all authorization checks (holding period, grace period, R52 freeze).
@@ -905,18 +819,7 @@ module deadmkt::escrow {
         assert!(expired, error::permission_denied(E_HOLDING_PERIOD_NOT_EXPIRED));
 
         // Compute min balance across all known tokens (max burnable triples)
-        let len = vector::length(&escrow.known_tokens);
-        let min_balance: u64 = 0xFFFFFFFFFFFFFFFF;
-        let i = 0;
-        while (i < len) {
-            let token_addr = *vector::borrow(&escrow.known_tokens, i);
-            let bal = if (table::contains(&escrow.balances, token_addr)) {
-                *table::borrow(&escrow.balances, token_addr)
-            } else { 0 };
-            if (bal < min_balance) { min_balance = bal; };
-            i = i + 1;
-        };
-        if (len == 0) { min_balance = 0; };
+        let min_balance = min_triple(escrow);
 
         // Reset config
         config.holding_period_started = false;
@@ -967,18 +870,7 @@ module deadmkt::escrow {
 
         // Compute min balance (equal triples)
         let escrow = borrow_global<Escrow>(trustee_addr);
-        let len = vector::length(&escrow.known_tokens);
-        let min_balance: u64 = 0xFFFFFFFFFFFFFFFF;
-        let i = 0;
-        while (i < len) {
-            let token_addr = *vector::borrow(&escrow.known_tokens, i);
-            let bal = if (table::contains(&escrow.balances, token_addr)) {
-                *table::borrow(&escrow.balances, token_addr)
-            } else { 0 };
-            if (bal < min_balance) { min_balance = bal; };
-            i = i + 1;
-        };
-        if (len == 0) { min_balance = 0; };
+        let min_balance = min_triple(escrow);
 
         // Clear pending
         config.pending_rushed = option::none();
@@ -1269,5 +1161,31 @@ module deadmkt::escrow {
     #[test_only]
     public fun init_for_test(deployer: &signer) {
         init_module(deployer);
+    }
+
+    #[test_only]
+    public fun set_protocol_tokens_for_test(emm: address, kay: address, tee: address) acquires ProtocolTokenSet {
+        register_protocol_tokens(emm, kay, tee);
+    }
+
+    // C-NO-PT-WD test helper. Zero out all known-token balances for a
+    // trader without going through claim_all (which has been removed).
+    // Tests that need an empty-escrow state as a setup step (deregister
+    // flows, heartbeat-after-reap, etc.) use this in place of the
+    // former claim_all-as-drain pattern.
+    #[test_only]
+    public fun drain_balances_for_test(nft_id: u64) acquires Escrow {
+        let trustee_addr = get_trustee_addr(nft_id);
+        let escrow = borrow_global_mut<Escrow>(trustee_addr);
+        let len = vector::length(&escrow.known_tokens);
+        let i = 0;
+        while (i < len) {
+            let token_addr = *vector::borrow(&escrow.known_tokens, i);
+            if (table::contains(&escrow.balances, token_addr)) {
+                let balance = table::borrow_mut(&mut escrow.balances, token_addr);
+                *balance = 0;
+            };
+            i = i + 1;
+        };
     }
 }

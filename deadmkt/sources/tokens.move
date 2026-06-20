@@ -36,6 +36,12 @@ module deadmkt::tokens {
     use deadmkt::nft;
 
     // ================================================================
+    // Friends -- enables exits::execute_burn_pair to sweep escrow on burn
+    // ================================================================
+
+    friend deadmkt::exits;
+
+    // ================================================================
     // Constants
     // ================================================================
 
@@ -111,7 +117,7 @@ module deadmkt::tokens {
     const E_HAS_ACTIVE_LOCKS: u64 = 27;
     const E_NOT_ADMIN: u64 = 28;
     const E_ALREADY_INITIALIZED: u64 = 29;
-    const E_VRF_NOT_INITIALIZED: u64 = 30;
+    const E_DVRF_NOT_INITIALIZED: u64 = 30;
     const E_AMOUNT_BELOW_TRADE_MIN: u64 = 31;
     const E_DUST_TOO_LARGE: u64 = 32;
     const E_SELF_DONATE: u64 = 33;
@@ -217,15 +223,15 @@ module deadmkt::tokens {
     }
 
     // ================================================================
-    // dVRF V3 -- Permit-based capability for Supra VRF requests
+    // dVRF V3 -- Permit-based capability for Supra dVRF requests
     // ================================================================
 
-    /// Module identifier for the VRF permit (used as type parameter).
-    struct DeadMKTVrf has store {}
+    /// Module identifier for the dVRF permit (used as type parameter).
+    struct DeadMKTDvrf has store {}
 
-    /// Stores the VRF permit capability. Created once via init_vrf().
-    struct VrfPermitCap has key {
-        permit: SupraVRFPermit<DeadMKTVrf>,
+    /// Stores the dVRF permit capability. Created once via init_dvrf().
+    struct DvrfPermitCap has key {
+        permit: SupraVRFPermit<DeadMKTDvrf>,
     }
 
     // ================================================================
@@ -246,7 +252,7 @@ module deadmkt::tokens {
     }
 
     #[event]
-    struct VdrfTriggered has drop, store {
+    struct DvrfTriggered has drop, store {
         trigger_address: address,
         supra_committed: u64,
         m_amount: u64,
@@ -256,7 +262,7 @@ module deadmkt::tokens {
     }
 
     #[event]
-    struct VdrfPeriodSet has drop, store {
+    struct DvrfPeriodSet has drop, store {
         roll_result: u64,
         hold_duration_secs: u64,
         period_end: u64,
@@ -290,6 +296,16 @@ module deadmkt::tokens {
         timestamp: u64,
     }
 
+    // C-NO-PT-WD (2026-05-19): four-way burn reason tag. Lets consumers
+    // (indexer, dashboard, AI trader) distinguish gas top-ups from
+    // profit takeouts from exits without address-comparison heuristics.
+    // Document the mapping wherever this event is consumed.
+    const BURN_REASON_FROM_ESCROW: u8 = 0;      // gas top-up; SUPRA returns to escrow
+    const BURN_REASON_TO_BENEFICIARY: u8 = 1;   // profit takeout; SUPRA to beneficiary wallet
+    const BURN_REASON_RUSHED_WITHDRAWAL: u8 = 2; // emergency exit; SUPRA to beneficiary wallet
+    const BURN_REASON_CLAIM_ALL: u8 = 3;        // end-of-life exit; SUPRA to beneficiary wallet
+    const BURN_REASON_BURN_EXIT: u8 = 4;        // exits::execute_burn_pair sweep; SUPRA to beneficiary wallet
+
     #[event]
     struct MktBurned has drop, store {
         burner_address: address,
@@ -297,6 +313,9 @@ module deadmkt::tokens {
         amount_each: u64,
         supra_returned: u64,
         timestamp: u64,
+        // 0=from_escrow, 1=to_beneficiary, 2=rushed_withdrawal,
+        // 3=claim_all, 4=burn_exit. See BURN_REASON_* consts.
+        reason: u8,
     }
 
     #[event]
@@ -328,6 +347,17 @@ module deadmkt::tokens {
         to_nft_id: u64,
         token_metadata: address,
         amount: u64,
+        timestamp: u64,
+    }
+
+    #[event]
+    struct MintConfigUpdated has drop, store {
+        updated_by: address,
+        first_mint_hold_secs: u64,
+        dvrf_timeout_blocks: u64,
+        block_base_duration_secs: u64,
+        rotation_hour_step: u64,
+        dvrf_enabled: bool,
         timestamp: u64,
     }
 
@@ -451,30 +481,38 @@ module deadmkt::tokens {
             rotation_hour_step: DEFAULT_ROTATION_HOUR_STEP,
             dvrf_enabled: false,
         });
+
+        // ESC-1: hand escrow the canonical EMM/KAY/TEE metadata addresses so its
+        // deposit allow-list keeps known_tokens restricted to the protocol tokens.
+        escrow::register_protocol_tokens(emm_metadata_addr, kay_metadata_addr, tee_metadata_addr);
     }
 
     // ================================================================
-    // init_vrf -- one-time setup for dVRF V3 permit
+    // init_dvrf -- one-time setup for dVRF V3 permit
     //
     // Call after deploy + wallet whitelisting:
     //   1. deposit::whitelist_client_address(admin, max_txn_fee)
     //   2. Deploy contract
-    //   3. init_vrf(admin)
+    //   3. init_dvrf(admin)
     //   4. deposit::deposit_fund_v2(admin, @deadmkt, amount)
     //   5. update_mint_config(..., dvrf_enabled: true)
+    //
+    // NB: the framework helper is still named `deposit::init_vrf_module`
+    // -- it's an upstream Supra API we can't rename. Our entry function
+    // calls it but exposes the dVRF-consistent name to operators.
     // ================================================================
 
-    public entry fun init_vrf(
+    public entry fun init_dvrf(
         admin: &signer,
     ) {
         let admin_addr = signer::address_of(admin);
         assert!(admin_addr == pool_config::get_admin(),
             error::permission_denied(E_NOT_ADMIN));
-        assert!(!exists<VrfPermitCap>(@deadmkt),
+        assert!(!exists<DvrfPermitCap>(@deadmkt),
             error::already_exists(E_ALREADY_INITIALIZED));
 
-        let permit = deposit::init_vrf_module<DeadMKTVrf>(admin);
-        move_to(admin, VrfPermitCap { permit });
+        let permit = deposit::init_vrf_module<DeadMKTDvrf>(admin);
+        move_to(admin, DvrfPermitCap { permit });
     }
 
     // ================================================================
@@ -599,7 +637,7 @@ module deadmkt::tokens {
         m_amount: u64,
         k_amount: u64,
         t_amount: u64,
-    ) acquires GlobalMintState, NftMintState, PendingMintEscrow, MintConfig, VrfPermitCap, Treasury, TokenCaps {
+    ) acquires GlobalMintState, NftMintState, PendingMintEscrow, MintConfig, DvrfPermitCap, Treasury, TokenCaps {
         let caller_addr = signer::address_of(caller);
         let now = timestamp::now_seconds();
 
@@ -686,7 +724,7 @@ module deadmkt::tokens {
                 gs.pending_trigger_t = t_amount;
                 gs.pending_since = block::get_current_block_height();
 
-                event::emit(VdrfTriggered {
+                event::emit(DvrfTriggered {
                     trigger_address: caller_addr,
                     supra_committed: supra_cost,
                     m_amount, k_amount, t_amount,
@@ -697,10 +735,10 @@ module deadmkt::tokens {
                 // If not enabled, state stays DVRF_PENDING for admin_trigger_roll.
                 let mint_config = borrow_global<MintConfig>(@deadmkt);
                 if (mint_config.dvrf_enabled) {
-                    assert!(exists<VrfPermitCap>(@deadmkt),
-                        error::not_found(E_VRF_NOT_INITIALIZED));
-                    let permit = &borrow_global<VrfPermitCap>(@deadmkt).permit;
-                    supra_vrf::rng_request_v2<DeadMKTVrf>(
+                    assert!(exists<DvrfPermitCap>(@deadmkt),
+                        error::not_found(E_DVRF_NOT_INITIALIZED));
+                    let permit = &borrow_global<DvrfPermitCap>(@deadmkt).permit;
+                    supra_vrf::rng_request_v2<DeadMKTDvrf>(
                         permit,
                         string::utf8(b"dvrf_callback"),
                         1,                    // 1 random number
@@ -786,7 +824,7 @@ module deadmkt::tokens {
             let nft_state = borrow_global_mut<NftMintState>(trigger_addr);
             nft_state.pending_mint = option::some(pending);
 
-            event::emit(VdrfPeriodSet {
+            event::emit(DvrfPeriodSet {
                 roll_result: roll,
                 hold_duration_secs: hold_duration,
                 period_end,
@@ -975,7 +1013,7 @@ module deadmkt::tokens {
     //   - Only callable when state == DVRF_PENDING (no-op otherwise)
     //   - Only callable after dvrf_timeout_blocks have passed
     //   - SUPRA is refunded to the original trigger trustee, not the caller
-    //   - No trust required: the timeout proves the VRF failed
+    //   - No trust required: the timeout proves the dVRF failed
     //
     // The caller pays gas. The trigger trustee gets their SUPRA back.
     // Global state resets to AWAITING_TRIGGER so minting resumes.
@@ -1147,6 +1185,7 @@ module deadmkt::tokens {
             amount_each: burn_amount,
             supra_returned: supra_return,
             timestamp: timestamp::now_seconds(),
+            reason: BURN_REASON_FROM_ESCROW,
         });
     }
 
@@ -1182,6 +1221,7 @@ module deadmkt::tokens {
             amount_each: burn_amount,
             supra_returned: supra_return,
             timestamp: timestamp::now_seconds(),
+            reason: BURN_REASON_TO_BENEFICIARY,
         });
     }
 
@@ -1254,8 +1294,52 @@ module deadmkt::tokens {
                 amount_each: burn_amount,
                 supra_returned: supra_return,
                 timestamp: timestamp::now_seconds(),
+                reason: BURN_REASON_CLAIM_ALL,
             });
         };
+    }
+
+    // ================================================================
+    // burn_to_supra_for_exit -- friend variant for exits::execute_burn_pair
+    // ================================================================
+
+    /// No-signer variant of claim_all_as_supra used by the burn-exit orchestrator.
+    /// Drains the equal EMM/KAY/TEE triple from nft_id's escrow, burns the
+    /// triple, returns SUPRA to beneficiary_addr. Bypasses holding-period +
+    /// grace-period + R52 checks (the burn-exit choice supersedes them).
+    ///
+    /// Returns the SUPRA amount paid to beneficiary (for the BurnExecuted event).
+    /// Returns 0 if no escrow exists or escrow is empty.
+    public(friend) fun burn_to_supra_for_exit(
+        nft_id: u64,
+        beneficiary_addr: address,
+    ): u64 acquires Treasury, GlobalMintState, TokenCaps {
+        let (trustee_addr, burn_amount) = escrow::compute_min_triple_for_exit(nft_id);
+        if (burn_amount == 0) {
+            return 0
+        };
+
+        let supra_return = burn_triples_from_escrow(trustee_addr, burn_amount);
+
+        let treasury = borrow_global<Treasury>(@deadmkt);
+        assert!(
+            coin::balance<SupraCoin>(treasury.addr) >= supra_return,
+            error::invalid_state(E_INSUFFICIENT_TREASURY)
+        );
+        let treasury_signer =
+            account::create_signer_with_capability(&treasury.signer_cap);
+        coin::transfer<SupraCoin>(&treasury_signer, beneficiary_addr, supra_return);
+
+        event::emit(MktBurned {
+            burner_address: trustee_addr,
+            recipient_address: beneficiary_addr,
+            amount_each: burn_amount,
+            supra_returned: supra_return,
+            timestamp: timestamp::now_seconds(),
+            reason: BURN_REASON_BURN_EXIT,
+        });
+
+        supra_return
     }
 
     // ================================================================
@@ -1296,6 +1380,7 @@ module deadmkt::tokens {
                 amount_each: burn_amount,
                 supra_returned: supra_return,
                 timestamp: timestamp::now_seconds(),
+                reason: BURN_REASON_RUSHED_WITHDRAWAL,
             });
         };
     }
@@ -1432,7 +1517,9 @@ module deadmkt::tokens {
         assert!(min_trade > 0 && amount < min_trade,
             error::invalid_argument(E_DUST_TOO_LARGE));
 
-        // Recipient must be registered and alive
+        // Recipient must be registered. (Liveness is NOT required: a dust
+        // donation is a zero-sum credit into the recipient's own escrow and
+        // refreshes their last_activity, same as any settlement credit.)
         let recipient_addr = nft::get_trustee_address(recipient_nft_id);
         assert!(escrow::is_registered(recipient_addr),
             error::not_found(E_NOT_REGISTERED));
@@ -1510,6 +1597,16 @@ module deadmkt::tokens {
         config.block_base_duration_secs = block_base_duration_secs;
         config.rotation_hour_step = rotation_hour_step;
         config.dvrf_enabled = dvrf_enabled;
+
+        event::emit(MintConfigUpdated {
+            updated_by: admin_addr,
+            first_mint_hold_secs,
+            dvrf_timeout_blocks,
+            block_base_duration_secs,
+            rotation_hour_step,
+            dvrf_enabled,
+            timestamp: timestamp::now_seconds(),
+        });
     }
 
     // ================================================================
@@ -1697,5 +1794,41 @@ module deadmkt::tokens {
         roll: u64,
     ) acquires GlobalMintState, NftMintState, PendingMintEscrow, MintConfig {
         process_roll(roll);
+    }
+
+    // Test helper: poke a PendingMint into NftMintState at the trustee's
+    // address without staging Treasury / PendingMintEscrow / dVRF state.
+    // Used by exits_tests to exercise the rev6 pending-mint guard on
+    // execute_burn_pair.
+    #[test_only]
+    public fun set_pending_mint_for_test(
+        trustee: &signer,
+        m_amount: u64,
+        k_amount: u64,
+        t_amount: u64,
+        supra_cost: u64,
+        claimable_at: u64,
+    ) acquires NftMintState {
+        let addr = signer::address_of(trustee);
+        let pm = PendingMint { m_amount, k_amount, t_amount, supra_cost, claimable_at };
+        if (!exists<NftMintState>(addr)) {
+            move_to(trustee, NftMintState {
+                first_mint_completed: false,
+                pending_mint: option::some(pm),
+            });
+        } else {
+            let st = borrow_global_mut<NftMintState>(addr);
+            st.pending_mint = option::some(pm);
+        };
+    }
+
+    // Test helper: clear PendingMint from NftMintState. Mirror of the
+    // above; used by tests that want to exercise the post-resolve path.
+    #[test_only]
+    public fun clear_pending_mint_for_test(addr: address) acquires NftMintState {
+        if (exists<NftMintState>(addr)) {
+            let st = borrow_global_mut<NftMintState>(addr);
+            st.pending_mint = option::none();
+        };
     }
 }

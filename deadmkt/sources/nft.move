@@ -1,13 +1,17 @@
 /// DeadMKT NFT -- Standalone identity primitive
 ///
 /// Creates soulbound Trustee + transferable Beneficiary NFT pairs.
-/// The pair establishes a trust-separated keypair identity:
+/// The pair establishes a trust-separated identity:
 ///   - Trustee: holds the Ed25519 private key, operates the node
-///   - Beneficiary: receives all funds, controls withdrawal and burn
+///   - Beneficiary: receives all funds, controls withdrawal
+///   - Sponsor (NEW): capital provider; receives the mint-fee refund on burn
 ///
-/// FRIENDS: deadmkt::escrow (calls record_registration + record_deregistration)
+/// Three-role model + linear time-decay refund + bootstrap lockout +
+/// last-NFT carve-out are implemented in exits.move (the burn orchestrator).
+/// This module is the state + lookup layer; exits.move is the active layer.
 ///
-/// IMPORT PATHS: Adjust per VERIFIED_IMPORTS.md after Build 1A.
+/// FRIENDS: deadmkt::escrow (record_deregistration),
+///          deadmkt::exits  (set_burn_requested / destroy_pair)
 module deadmkt::nft {
 
     // ================================================================
@@ -18,7 +22,6 @@ module deadmkt::nft {
     use std::vector;
     use std::error;
 
-    use supra_framework::account::{Self, SignerCapability};
     use supra_framework::timestamp;
     use supra_framework::event;
     use supra_framework::coin;
@@ -27,16 +30,15 @@ module deadmkt::nft {
 
     use aptos_std::table::{Self, Table};
 
+    use deadmkt::ops_treasury;
+    use deadmkt::pool_config;
+
     // ================================================================
-    // Friends -- enables escrow to call record_deregistration
-    // NOTE: Won't compile standalone. Only resolves in unified package.
-    // For standalone testing, comment out and change public(friend) to public.
+    // Friends
     // ================================================================
 
     friend deadmkt::escrow;
-
-    // R58: burn_pair fund-safety guard uses NFTRegistry.active_escrows
-    // (not escrow::has_escrow -- that would create nft<->escrow circular dependency)
+    friend deadmkt::exits;
 
     // ================================================================
     // Error codes
@@ -45,68 +47,46 @@ module deadmkt::nft {
     const E_INVALID_PUBKEY_LENGTH: u64 = 1;
     const E_ALREADY_HAS_NFT: u64 = 2;
     const E_INSUFFICIENT_FUNDS: u64 = 3;
-    const E_NO_MINT_BOND: u64 = 4;
-    const E_BOND_STILL_LOCKED: u64 = 5;
     const E_NOT_ADMIN: u64 = 6;
-    const E_LOCK_TOO_SHORT: u64 = 7;
-    const E_NOT_BENEFICIARY: u64 = 8;
     const E_NFT_NOT_FOUND: u64 = 9;
     const E_NFT_BURNED: u64 = 10;
     const E_INVALID_NEW_ADMIN: u64 = 11;
     const E_NO_PENDING_TRANSFER: u64 = 12;
     const E_NOT_PROPOSED_ADMIN: u64 = 13;
     const E_PENDING_TRANSFER_EXISTS: u64 = 14;
-    const E_BURN_COOLDOWN: u64 = 15;        // R51: burn_cooldown_seconds not elapsed since deregistration
-    const E_ESCROW_EXISTS: u64 = 16;         // R58: Escrow resource still exists -- deregister first
+    const E_BURN_COOLDOWN: u64 = 15;            // R51: burn_cooldown_seconds not elapsed since deregistration
+    const E_INVALID_SPONSOR: u64 = 17;          // sponsor == @0x0 not allowed
+    const E_BURN_ALREADY_REQUESTED: u64 = 18;   // set_burn_requested called twice
 
     // ================================================================
     // Constants
     // ================================================================
 
-    /// Default bond: 10,000 SUPRA (8 decimals)
-    const DEFAULT_BOND_AMOUNT: u64 = 1000000000000; // 10_000 * 1e8
-
-    /// Default lock: 30 days in seconds
-    const DEFAULT_BOND_LOCK_SECONDS: u64 = 2592000; // 30 * 24 * 60 * 60
-
-    /// Minimum lock period: 1 minute
-    const MIN_BOND_LOCK_SECONDS: u64 = 60;
-
-    /// Default burn cooldown: 1 hour (R51)
+    /// Default burn cooldown: 1 hour (R51 -- protects commit-violation reporting window)
     const DEFAULT_BURN_COOLDOWN_SECONDS: u64 = 3600;
 
     /// Ed25519 public key length
     const ED25519_PUBKEY_LENGTH: u64 = 32;
 
-    /// Resource account seed for bond vault
-    const BOND_VAULT_SEED: vector<u8> = b"deadmkt_bond_vault";
-
     // ================================================================
     // Resources -- module level (stored at @deadmkt)
     // ================================================================
 
-    /// Module-controlled vault for holding bonded SUPRA.
-    /// No private key exists for this address -- only module code moves funds.
-    struct BondVault has key {
-        signer_cap: SignerCapability,
-        vault_address: address,
-    }
-
     /// Global NFT registry tracking all minted pairs.
     struct NFTRegistry has key {
         next_id: u64,
-        trustee_nfts: Table<u64, address>,      // nft_id -> trustee address
-        beneficiary_nfts: Table<u64, address>,   // nft_id -> BeneficiaryNFT object address
-        burned: Table<u64, bool>,                // nft_id -> true if burned
-        deregistered_at: Table<u64, u64>,        // R51: nft_id -> timestamp of last deregister_trader
-        active_escrows: Table<u64, bool>,        // R58: nft_id -> true if escrow registered
-        total_minted: u64,                       // Only incremented, never decremented
+        trustee_nfts: Table<u64, address>,       // nft_id -> trustee address
+        beneficiary_nfts: Table<u64, address>,    // nft_id -> BeneficiaryNFT object address
+        burned: Table<u64, bool>,                 // nft_id -> true if burned
+        deregistered_at: Table<u64, u64>,         // R51: nft_id -> timestamp of last deregister_trader
+        sponsors: Table<u64, address>,            // nft_id -> sponsor address (immutable post-mint)
+        burn_requested_at: Table<u64, u64>,       // nft_id -> batch number; membership == burn requested
+        cohort_started_at: u64,                   // timestamp of last N: 0 -> 1 transition (bootstrap lockout source)
+        total_minted: u64,                        // Only incremented, never decremented
     }
 
-    /// Admin-configurable bond parameters.
+    /// Admin-configurable parameters.
     struct NftConfig has key {
-        bond_amount: u64,
-        bond_lock_seconds: u64,
         burn_cooldown_seconds: u64,     // R51: min seconds after deregister before burn allowed
         admin: address,
     }
@@ -128,14 +108,6 @@ module deadmkt::nft {
         created_at: u64,
     }
 
-    /// Refundable anti-spam bond, reclaimable after lock period.
-    struct MintBond has key {
-        nft_id: u64,
-        amount: u64,
-        unlock_at: u64,
-        minted_at: u64,
-    }
-
     // ================================================================
     // Resources -- per-object (stored at BeneficiaryNFT object address)
     // ================================================================
@@ -155,35 +127,11 @@ module deadmkt::nft {
         nft_id: u64,
         trustee: address,
         beneficiary: address,
+        sponsor: address,
         ed25519_pubkey: vector<u8>,
-        bond_amount: u64,
-        unlock_at: u64,
+        mint_fee_paid: u64,             // ops_treasury fee at the moment of mint
         timestamp: u64,
-    }
-
-    #[event]
-    struct NFTPairBurned has drop, store {
-        nft_id: u64,
-        trustee: address,
-        beneficiary: address,
-        timestamp: u64,
-    }
-
-    #[event]
-    struct MintBondReclaimed has drop, store {
-        nft_id: u64,
-        amount: u64,
-        trustee: address,
-        timestamp: u64,
-    }
-
-    #[event]
-    struct BondConfigUpdated has drop, store {
-        old_amount: u64,
-        new_amount: u64,
-        old_lock: u64,
-        new_lock: u64,
-        timestamp: u64,
+        cohort_started: bool,           // true if this mint started a new cohort (N: 0 -> 1)
     }
 
     #[event]
@@ -213,34 +161,20 @@ module deadmkt::nft {
     fun init_module(deployer: &signer) {
         let deployer_addr = signer::address_of(deployer);
 
-        // Create bond vault resource account
-        let (vault_signer, signer_cap) = account::create_resource_account(deployer, BOND_VAULT_SEED);
-        let vault_address = signer::address_of(&vault_signer);
-
-        // Register vault for SupraCoin so it can receive bond transfers
-        if (!coin::is_account_registered<SupraCoin>(vault_address)) {
-            coin::register<SupraCoin>(&vault_signer);
-        };
-
-        move_to(deployer, BondVault {
-            signer_cap,
-            vault_address,
-        });
-
         move_to(deployer, NFTRegistry {
             next_id: 1,
             trustee_nfts: table::new(),
             beneficiary_nfts: table::new(),
             burned: table::new(),
-            deregistered_at: table::new(),      // R51
-            active_escrows: table::new(),       // R58
+            deregistered_at: table::new(),
+            sponsors: table::new(),
+            burn_requested_at: table::new(),
+            cohort_started_at: 0,           // set on first 0 -> 1 mint
             total_minted: 0,
         });
 
         move_to(deployer, NftConfig {
-            bond_amount: DEFAULT_BOND_AMOUNT,
-            bond_lock_seconds: DEFAULT_BOND_LOCK_SECONDS,
-            burn_cooldown_seconds: DEFAULT_BURN_COOLDOWN_SECONDS,   // R51: 1 hour
+            burn_cooldown_seconds: DEFAULT_BURN_COOLDOWN_SECONDS,
             admin: deployer_addr,
         });
     }
@@ -249,10 +183,17 @@ module deadmkt::nft {
     // Entry functions
     // ================================================================
 
-    /// Mint a Trustee + Beneficiary NFT pair with a refundable SUPRA bond.
+    /// Mint a Trustee + Beneficiary NFT pair.
     ///
-    /// The trustee provides their Ed25519 public key (used for order signing)
-    /// and designates a beneficiary address that receives the BeneficiaryNFT.
+    /// The trustee provides their Ed25519 public key (used for order signing),
+    /// designates a beneficiary address that receives the BeneficiaryNFT, and
+    /// designates a sponsor address that will receive the mint-fee refund on burn.
+    ///
+    /// The mint_fee SUPRA is withdrawn from the trustee at mint time and forwarded
+    /// to ops_treasury for later refund or operational spend.
+    ///
+    /// If this mint pushes N from 0 to 1, the bootstrap lockout window starts
+    /// (see exits.move BOOTSTRAP_GRACE_SECS).
     ///
     /// After minting, the trustee must separately call escrow::register_trader()
     /// to begin trading on DeadMKT.
@@ -260,7 +201,8 @@ module deadmkt::nft {
         trustee: &signer,
         ed25519_pubkey: vector<u8>,
         beneficiary: address,
-    ) acquires NftConfig, BondVault, NFTRegistry {
+        sponsor: address,
+    ) acquires NFTRegistry {
         let trustee_addr = signer::address_of(trustee);
         let now = timestamp::now_seconds();
 
@@ -276,21 +218,33 @@ module deadmkt::nft {
             error::already_exists(E_ALREADY_HAS_NFT)
         );
 
-        let config = borrow_global<NftConfig>(@deadmkt);
-        let bond_amount = config.bond_amount;
-        let bond_lock_seconds = config.bond_lock_seconds;
+        assert!(sponsor != @0x0, error::invalid_argument(E_INVALID_SPONSOR));
 
-        // --- Bond transfer ---
+        // --- Mint fee transfer ---
 
-        if (bond_amount > 0) {
+        let mint_fee = ops_treasury::get_mint_fee();
+        if (mint_fee > 0) {
             assert!(
-                coin::balance<SupraCoin>(trustee_addr) >= bond_amount,
+                coin::balance<SupraCoin>(trustee_addr) >= mint_fee,
                 error::invalid_state(E_INSUFFICIENT_FUNDS)
             );
-
-            let vault = borrow_global<BondVault>(@deadmkt);
-            coin::transfer<SupraCoin>(trustee, vault.vault_address, bond_amount);
+            let fee_coin = coin::withdraw<SupraCoin>(trustee, mint_fee);
+            ops_treasury::deposit_mint_fee(fee_coin);
         };
+
+        // --- Cohort tracking (bootstrap lockout source) ---
+        //
+        // If live_nft_count was 0 BEFORE this mint, this transitions N: 0 -> 1
+        // and starts a new cohort window. The mint count increments later when
+        // escrow::register_trader is called, but cohort_started_at fires here
+        // so that a burn cannot beat a fresh cohort by minting + requesting
+        // within the same block before any other NFT can mint in.
+        let live_now = pool_config::get_live_nft_count();
+        let cohort_started_flag = if (live_now == 0) {
+            let r = borrow_global_mut<NFTRegistry>(@deadmkt);
+            r.cohort_started_at = now;
+            true
+        } else { false };
 
         // --- Assign NFT ID ---
 
@@ -318,28 +272,17 @@ module deadmkt::nft {
             created_at: now,
         });
 
-        // Enable ungated transfer so beneficiary can freely transfer the NFT
         let transfer_ref = object::generate_transfer_ref(&constructor_ref);
         object::enable_ungated_transfer(&transfer_ref);
 
-        // Transfer object from trustee (creator) to beneficiary
         let obj = object::address_to_object<BeneficiaryNFT>(obj_addr);
         object::transfer(trustee, obj, beneficiary);
-
-        // --- Create MintBond ---
-
-        let unlock_at = now + bond_lock_seconds;
-        move_to(trustee, MintBond {
-            nft_id,
-            amount: bond_amount,
-            unlock_at,
-            minted_at: now,
-        });
 
         // --- Registry entries ---
 
         table::add(&mut registry.trustee_nfts, nft_id, trustee_addr);
         table::add(&mut registry.beneficiary_nfts, nft_id, obj_addr);
+        table::add(&mut registry.sponsors, nft_id, sponsor);
 
         // --- Event ---
 
@@ -347,192 +290,11 @@ module deadmkt::nft {
             nft_id,
             trustee: trustee_addr,
             beneficiary,
+            sponsor,
             ed25519_pubkey,
-            bond_amount,
-            unlock_at,
+            mint_fee_paid: mint_fee,
             timestamp: now,
-        });
-    }
-
-    /// Reclaim the refundable bond after the lock period expires.
-    /// Does NOT affect the NFT, escrow, or trading status.
-    public entry fun reclaim_mint_bond(
-        trustee: &signer,
-    ) acquires MintBond, BondVault {
-        let trustee_addr = signer::address_of(trustee);
-        let now = timestamp::now_seconds();
-
-        // Must own a TrusteeNFT
-        assert!(exists<TrusteeNFT>(trustee_addr), error::not_found(E_NFT_NOT_FOUND));
-
-        // Must have an outstanding bond
-        assert!(exists<MintBond>(trustee_addr), error::not_found(E_NO_MINT_BOND));
-
-        let bond = borrow_global<MintBond>(trustee_addr);
-        let bond_nft_id = bond.nft_id;
-        let bond_amount = bond.amount;
-
-        // Lock must have expired
-        assert!(now >= bond.unlock_at, error::permission_denied(E_BOND_STILL_LOCKED));
-
-        // Transfer bond back to trustee
-        if (bond_amount > 0) {
-            let vault = borrow_global<BondVault>(@deadmkt);
-            let vault_signer = account::create_signer_with_capability(&vault.signer_cap);
-            coin::transfer<SupraCoin>(&vault_signer, trustee_addr, bond_amount);
-        };
-
-        // Destroy MintBond resource
-        let MintBond { nft_id: _, amount: _, unlock_at: _, minted_at: _ } =
-            move_from<MintBond>(trustee_addr);
-
-        event::emit(MintBondReclaimed {
-            nft_id: bond_nft_id,
-            amount: bond_amount,
-            trustee: trustee_addr,
-            timestamp: now,
-        });
-    }
-
-    /// Permanently destroy an NFT pair. Only the beneficiary can burn.
-    ///
-    /// If the bond hasn't been reclaimed but the lock has expired, the bond
-    /// is auto-returned to the trustee during burn.
-    ///
-    /// R58: Escrow must be emptied and deregistered BEFORE burning.
-    /// R51: Must wait burn_cooldown_seconds after deregistration -- gives
-    ///      reporters time to submit violation proof before pubkey is destroyed.
-    public entry fun burn_pair(
-        beneficiary: &signer,
-        nft_id: u64,
-    ) acquires NFTRegistry, NftConfig, TrusteeNFT, BeneficiaryNFT, MintBond, BondVault {
-        let beneficiary_addr = signer::address_of(beneficiary);
-        let now = timestamp::now_seconds();
-
-        let registry = borrow_global_mut<NFTRegistry>(@deadmkt);
-
-        // --- Verify NFT exists and not already burned ---
-
-        assert!(
-            table::contains(&registry.trustee_nfts, nft_id),
-            error::not_found(E_NFT_NOT_FOUND)
-        );
-        assert!(
-            !table::contains(&registry.burned, nft_id),
-            error::invalid_state(E_NFT_BURNED)
-        );
-
-        let trustee_addr = *table::borrow(&registry.trustee_nfts, nft_id);
-        let obj_addr = *table::borrow(&registry.beneficiary_nfts, nft_id);
-
-        // --- Verify caller is current beneficiary ---
-
-        let obj = object::address_to_object<BeneficiaryNFT>(obj_addr);
-        let current_beneficiary = object::owner(obj);
-        assert!(
-            beneficiary_addr == current_beneficiary,
-            error::permission_denied(E_NOT_BENEFICIARY)
-        );
-
-        // R58: Escrow fund-safety guard
-        // Prevent permanent fund lockup. If escrow is still registered,
-        // those funds become inaccessible after TrusteeNFT is destroyed.
-        // Correct lifecycle: deregister_trader() -> reclaim_mint_bond() -> burn_pair()
-        // active_escrows is set by escrow::register_trader (via record_registration)
-        // and cleared by escrow::deregister_trader (via record_deregistration).
-        assert!(
-            !table::contains(&registry.active_escrows, nft_id),
-            error::invalid_state(E_ESCROW_EXISTS)
-        );
-
-        // --- R51: Burn cooldown check ---
-        // If this NFT was ever deregistered, enforce cooldown period.
-        // Gives reporters time to submit commit violation proof before
-        // the pubkey is destroyed (which would make proof unverifiable).
-        if (table::contains(&registry.deregistered_at, nft_id)) {
-            let dereg_time = *table::borrow(&registry.deregistered_at, nft_id);
-            let config = borrow_global<NftConfig>(@deadmkt);
-            assert!(
-                now >= dereg_time + config.burn_cooldown_seconds,
-                error::permission_denied(E_BURN_COOLDOWN)
-            );
-        };
-
-        // --- Handle MintBond ---
-
-        if (exists<MintBond>(trustee_addr)) {
-            let bond = borrow_global<MintBond>(trustee_addr);
-
-            // Bond lock must have expired (either reclaim or auto-return during burn)
-            assert!(now >= bond.unlock_at, error::permission_denied(E_BOND_STILL_LOCKED));
-
-            let bond_amount = bond.amount;
-
-            // Auto-return bond to trustee
-            if (bond_amount > 0) {
-                let vault = borrow_global<BondVault>(@deadmkt);
-                let vault_signer = account::create_signer_with_capability(&vault.signer_cap);
-                coin::transfer<SupraCoin>(&vault_signer, trustee_addr, bond_amount);
-            };
-
-            // Destroy MintBond
-            let MintBond { nft_id: _, amount: _, unlock_at: _, minted_at: _ } =
-                move_from<MintBond>(trustee_addr);
-        };
-
-        // --- Destroy TrusteeNFT ---
-
-        let TrusteeNFT { id: _, ed25519_pubkey: _, created_at: _ } =
-            move_from<TrusteeNFT>(trustee_addr);
-
-        // --- Destroy BeneficiaryNFT ---
-
-        let BeneficiaryNFT { id: _, created_at: _ } =
-            move_from<BeneficiaryNFT>(obj_addr);
-
-        // --- Mark as burned in registry ---
-
-        table::add(&mut registry.burned, nft_id, true);
-
-        // total_minted NOT decremented -- historical count
-
-        event::emit(NFTPairBurned {
-            nft_id,
-            trustee: trustee_addr,
-            beneficiary: beneficiary_addr,
-            timestamp: now,
-        });
-    }
-
-    /// Update bond parameters for future mints.
-    /// Existing MintBonds are NOT retroactively changed.
-    /// bond_amount = 0 effectively disables the bond requirement.
-    public entry fun update_bond_config(
-        admin: &signer,
-        new_bond_amount: u64,
-        new_bond_lock_seconds: u64,
-    ) acquires NftConfig {
-        let admin_addr = signer::address_of(admin);
-        let config = borrow_global_mut<NftConfig>(@deadmkt);
-
-        assert!(admin_addr == config.admin, error::permission_denied(E_NOT_ADMIN));
-        assert!(
-            new_bond_lock_seconds >= MIN_BOND_LOCK_SECONDS,
-            error::invalid_argument(E_LOCK_TOO_SHORT)
-        );
-
-        let old_amount = config.bond_amount;
-        let old_lock = config.bond_lock_seconds;
-
-        config.bond_amount = new_bond_amount;
-        config.bond_lock_seconds = new_bond_lock_seconds;
-
-        event::emit(BondConfigUpdated {
-            old_amount,
-            new_amount: new_bond_amount,
-            old_lock,
-            new_lock: new_bond_lock_seconds,
-            timestamp: timestamp::now_seconds(),
+            cohort_started: cohort_started_flag,
         });
     }
 
@@ -550,27 +312,9 @@ module deadmkt::nft {
             error::invalid_argument(E_INVALID_NEW_ADMIN)
         );
         assert!(
-            !exists<PendingNftAdminTransfer>(@deadmkt),
+            !exists<PendingNftAdminTransfer>(admin_addr),
             error::already_exists(E_PENDING_TRANSFER_EXISTS)
         );
-
-        // Store pending transfer at module address
-        // NOTE: We need the deployer's signer to move_to @deadmkt.
-        // Since only admin can call this, and admin == deployer initially,
-        // we store at admin's address instead for simplicity.
-        // In production, use a resource account or store in NftConfig.
-        //
-        // ALTERNATIVE: Store inside NftConfig as an Option<PendingTransfer>.
-        // This avoids the move_to issue entirely. Let's do that instead.
-        // See the actual storage approach below -- we use a separate resource
-        // at the admin's address.
-
-        // Actually, the cleanest approach: store at @deadmkt since init_module
-        // already has the deployer signer. For post-init storage, we need a
-        // resource account or to restructure. Let's store it inline in NftConfig.
-        //
-        // REVISED: We cannot add fields to NftConfig after init. So we use the
-        // admin's address as storage location for the pending transfer.
 
         move_to(admin, PendingNftAdminTransfer {
             new_admin,
@@ -592,7 +336,6 @@ module deadmkt::nft {
         let config = borrow_global_mut<NftConfig>(@deadmkt);
         let old_admin = config.admin;
 
-        // Pending transfer must exist at old admin's address
         assert!(
             exists<PendingNftAdminTransfer>(old_admin),
             error::not_found(E_NO_PENDING_TRANSFER)
@@ -604,10 +347,8 @@ module deadmkt::nft {
             error::permission_denied(E_NOT_PROPOSED_ADMIN)
         );
 
-        // Apply transfer
         config.admin = new_admin_addr;
 
-        // Clean up
         let PendingNftAdminTransfer { new_admin: _, proposed_at: _ } =
             move_from<PendingNftAdminTransfer>(old_admin);
 
@@ -641,11 +382,77 @@ module deadmkt::nft {
     }
 
     // ================================================================
-    // View functions -- used by escrow, settlement, and external queries
+    // Friend functions -- called by exits.move (burn orchestrator)
+    // ================================================================
+
+    /// Mark an NFT as having an outstanding burn request.
+    /// Idempotency: caller (exits.move) should assert !is_burn_requested first.
+    public(friend) fun set_burn_requested(nft_id: u64, batch: u64) acquires NFTRegistry {
+        let registry = borrow_global_mut<NFTRegistry>(@deadmkt);
+        assert!(
+            !table::contains(&registry.burn_requested_at, nft_id),
+            error::invalid_state(E_BURN_ALREADY_REQUESTED)
+        );
+        table::add(&mut registry.burn_requested_at, nft_id, batch);
+    }
+
+    /// Destroy both NFTs and mark the pair as burned.
+    /// Pre-condition: caller already ran tokens::burn_to_supra_for_exit +
+    /// escrow::deregister_for_exit, so escrow + token state are clean.
+    /// R58 fund-safety is absorbed by call ordering -- no separate check here.
+    public(friend) fun destroy_pair(nft_id: u64) acquires NFTRegistry, TrusteeNFT, BeneficiaryNFT {
+        let registry = borrow_global_mut<NFTRegistry>(@deadmkt);
+
+        assert!(
+            table::contains(&registry.trustee_nfts, nft_id),
+            error::not_found(E_NFT_NOT_FOUND)
+        );
+        assert!(
+            !table::contains(&registry.burned, nft_id),
+            error::invalid_state(E_NFT_BURNED)
+        );
+
+        let trustee_addr = *table::borrow(&registry.trustee_nfts, nft_id);
+        let obj_addr = *table::borrow(&registry.beneficiary_nfts, nft_id);
+
+        let TrusteeNFT { id: _, ed25519_pubkey: _, created_at: _ } =
+            move_from<TrusteeNFT>(trustee_addr);
+
+        let BeneficiaryNFT { id: _, created_at: _ } =
+            move_from<BeneficiaryNFT>(obj_addr);
+
+        table::add(&mut registry.burned, nft_id, true);
+
+        // Clear burn-request flag (the request is now consumed).
+        if (table::contains(&registry.burn_requested_at, nft_id)) {
+            table::remove(&mut registry.burn_requested_at, nft_id);
+        };
+    }
+
+    // ================================================================
+    // Friend functions -- called by escrow
+    // ================================================================
+
+    /// R51: Called by escrow::deregister_trader().
+    /// Records the deregistration timestamp (burn cooldown). R58 fund-safety is
+    /// absorbed by call ordering in exits::execute_burn_pair, not a flag here.
+    public(friend) fun record_deregistration(nft_id: u64) acquires NFTRegistry {
+        let registry = borrow_global_mut<NFTRegistry>(@deadmkt);
+        let now = timestamp::now_seconds();
+        if (table::contains(&registry.deregistered_at, nft_id)) {
+            let entry = table::borrow_mut(&mut registry.deregistered_at, nft_id);
+            *entry = now;
+        } else {
+            table::add(&mut registry.deregistered_at, nft_id, now);
+        };
+    }
+
+    // ================================================================
+    // View functions
     // ================================================================
 
     // Get the current beneficiary (owner of the BeneficiaryNFT object).
-    // Always returns the CURRENT holder -- follows transfers automatically.
+    // Follows transfers automatically.
     #[view]
     public fun get_beneficiary(nft_id: u64): address acquires NFTRegistry {
         let registry = borrow_global<NFTRegistry>(@deadmkt);
@@ -701,31 +508,11 @@ module deadmkt::nft {
         borrow_global<NFTRegistry>(@deadmkt).total_minted
     }
 
-    // Get current bond configuration.
-    // Returns (bond_amount, bond_lock_seconds, burn_cooldown_seconds, admin).
+    // Get NFT config: (burn_cooldown_seconds, admin).
     #[view]
-    public fun get_nft_config(): (u64, u64, u64, address) acquires NftConfig {
+    public fun get_nft_config(): (u64, address) acquires NftConfig {
         let config = borrow_global<NftConfig>(@deadmkt);
-        (config.bond_amount, config.bond_lock_seconds, config.burn_cooldown_seconds, config.admin)
-    }
-
-    // Get mint bond status for a trustee address.
-    // Returns (exists, nft_id, amount, unlock_at).
-    // If no MintBond: (false, 0, 0, 0).
-    #[view]
-    public fun get_mint_bond(trustee_addr: address): (bool, u64, u64, u64) acquires MintBond {
-        if (!exists<MintBond>(trustee_addr)) {
-            return (false, 0, 0, 0)
-        };
-        let bond = borrow_global<MintBond>(trustee_addr);
-        (true, bond.nft_id, bond.amount, bond.unlock_at)
-    }
-
-    // Get total SUPRA held in the bond vault.
-    #[view]
-    public fun get_bond_vault_balance(): u64 acquires BondVault {
-        let vault = borrow_global<BondVault>(@deadmkt);
-        coin::balance<SupraCoin>(vault.vault_address)
+        (config.burn_cooldown_seconds, config.admin)
     }
 
     // Check if an NFT pair has been burned.
@@ -746,37 +533,76 @@ module deadmkt::nft {
         (true, nft.id)
     }
 
-    // ================================================================
-    // Friend functions -- called by escrow
-    // ================================================================
-
-    /// Record deregistration timestamp for R51 burn cooldown enforcement.
-    /// Called by escrow::deregister_trader().
-    /// Overwrites any previous value (re-register -> deregister cycle).
-    /// R58: Called by escrow::register_trader().
-    /// Marks nft_id as having an active escrow registration.
-    public(friend) fun record_registration(nft_id: u64) acquires NFTRegistry {
-        let registry = borrow_global_mut<NFTRegistry>(@deadmkt);
-        if (!table::contains(&registry.active_escrows, nft_id)) {
-            table::add(&mut registry.active_escrows, nft_id, true);
-        };
+    // True if an NFT has an outstanding burn request.
+    #[view]
+    public fun is_burn_requested(nft_id: u64): bool acquires NFTRegistry {
+        let registry = borrow_global<NFTRegistry>(@deadmkt);
+        table::contains(&registry.burn_requested_at, nft_id)
     }
 
-    /// R51: Called by escrow::deregister_trader().
-    /// Records deregistration timestamp (burn cooldown) and clears active escrow flag (R58).
-    public(friend) fun record_deregistration(nft_id: u64) acquires NFTRegistry {
-        let registry = borrow_global_mut<NFTRegistry>(@deadmkt);
-        let now = timestamp::now_seconds();
-        if (table::contains(&registry.deregistered_at, nft_id)) {
-            let entry = table::borrow_mut(&mut registry.deregistered_at, nft_id);
-            *entry = now;
+    // Batch number at which the burn was requested (0 if not requested).
+    #[view]
+    public fun get_burn_request_batch(nft_id: u64): u64 acquires NFTRegistry {
+        let registry = borrow_global<NFTRegistry>(@deadmkt);
+        if (table::contains(&registry.burn_requested_at, nft_id)) {
+            *table::borrow(&registry.burn_requested_at, nft_id)
         } else {
-            table::add(&mut registry.deregistered_at, nft_id, now);
-        };
-        // R58: Clear active escrow flag
-        if (table::contains(&registry.active_escrows, nft_id)) {
-            table::remove(&mut registry.active_escrows, nft_id);
-        };
+            0
+        }
+    }
+
+    // Sponsor address for an NFT (capital provider; receives burn refund).
+    #[view]
+    public fun get_sponsor(nft_id: u64): address acquires NFTRegistry {
+        let registry = borrow_global<NFTRegistry>(@deadmkt);
+        assert!(
+            table::contains(&registry.sponsors, nft_id),
+            error::not_found(E_NFT_NOT_FOUND)
+        );
+        *table::borrow(&registry.sponsors, nft_id)
+    }
+
+    // True if the NFT was deregistered at some point (R51 cooldown source).
+    #[view]
+    public fun was_deregistered(nft_id: u64): bool acquires NFTRegistry {
+        let registry = borrow_global<NFTRegistry>(@deadmkt);
+        table::contains(&registry.deregistered_at, nft_id)
+    }
+
+    // Timestamp of last deregistration (0 if never deregistered).
+    #[view]
+    public fun get_dereg_time(nft_id: u64): u64 acquires NFTRegistry {
+        let registry = borrow_global<NFTRegistry>(@deadmkt);
+        if (table::contains(&registry.deregistered_at, nft_id)) {
+            *table::borrow(&registry.deregistered_at, nft_id)
+        } else {
+            0
+        }
+    }
+
+    // Timestamp at which the TrusteeNFT was created (tenure source for decay).
+    // Aborts if NFT is burned (TrusteeNFT destroyed).
+    #[view]
+    public fun get_mint_timestamp(nft_id: u64): u64 acquires NFTRegistry, TrusteeNFT {
+        let registry = borrow_global<NFTRegistry>(@deadmkt);
+        assert!(
+            table::contains(&registry.trustee_nfts, nft_id),
+            error::not_found(E_NFT_NOT_FOUND)
+        );
+        assert!(
+            !table::contains(&registry.burned, nft_id),
+            error::invalid_state(E_NFT_BURNED)
+        );
+        let trustee_addr = *table::borrow(&registry.trustee_nfts, nft_id);
+        let nft = borrow_global<TrusteeNFT>(trustee_addr);
+        nft.created_at
+    }
+
+    // Timestamp of last N: 0 -> 1 transition (bootstrap lockout source).
+    // Returns 0 if no mint has ever happened.
+    #[view]
+    public fun get_cohort_started_at(): u64 acquires NFTRegistry {
+        borrow_global<NFTRegistry>(@deadmkt).cohort_started_at
     }
 
     // ================================================================
@@ -787,4 +613,7 @@ module deadmkt::nft {
     public fun init_for_test(deployer: &signer) {
         init_module(deployer);
     }
+
+    #[test_only]
+    public fun get_default_burn_cooldown_seconds(): u64 { DEFAULT_BURN_COOLDOWN_SECONDS }
 }

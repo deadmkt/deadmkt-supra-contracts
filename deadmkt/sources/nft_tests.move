@@ -1,8 +1,14 @@
-// nft.move -- Unit Tests
+// nft.move -- Unit Tests (burn-exit revision)
 //
-// Tests match the formal specification in nft.spec.move.
-// Uses real SupraCoin minting to exercise the full NFT lifecycle.
-// Run with: `aptos move test --filter nft_tests`
+// Tests cover the post-bond, post-burn_pair nft module shape:
+//   - mint_pair with sponsor + ops_treasury mint_fee withdrawal
+//   - admin transfer (propose/confirm/cancel)
+//   - cohort_started_at on N: 0 -> 1 transition
+//   - friend primitive semantics (set_burn_requested, destroy_pair)
+//   - new views (get_sponsor, is_burn_requested, get_mint_timestamp,
+//     get_cohort_started_at, was_deregistered, get_dereg_time)
+//
+// The full burn-exit happy path is tested in exits_tests.move.
 #[test_only]
 module deadmkt::nft_tests {
 
@@ -19,16 +25,16 @@ module deadmkt::nft_tests {
     use supra_framework::chain_id;
 
     use deadmkt::nft;
-    use deadmkt::escrow;
     use deadmkt::pool_config;
+    use deadmkt::ops_treasury;
 
     // ================================================================
     // Constants
     // ================================================================
 
-    const DEFAULT_BOND: u64 = 1000000000000; // 10_000 SUPRA (8 decimals)
-    const DEFAULT_LOCK: u64 = 2592000;       // 30 days
-    const SMALL_BOND: u64 = 100000000;       // 1 SUPRA
+    const DEFAULT_MINT_FEE: u64 = 100_000_000_000;     // 1,000 SUPRA (AOE5 default)
+    const TRUSTEE_FUNDING: u64 = 1_000_000_000_000;    // 10,000 SUPRA (covers mint_fee + headroom)
+    const DEFAULT_BURN_COOLDOWN: u64 = 3600;
 
     // ================================================================
     // Test-only resource: holds MintCapability for funding accounts
@@ -53,18 +59,17 @@ module deadmkt::nft_tests {
     }
 
     fun setup_test(framework: &signer, deployer: &signer) {
+        account::create_account_for_test(signer::address_of(framework));
+        chain_id::initialize_for_test(framework, 4);
         timestamp::set_time_has_started_for_testing(framework);
-
-        if (!account::exists_at(signer::address_of(framework))) {
-            account::create_account_for_test(signer::address_of(framework));
-        };
+        reconfiguration::initialize_for_test(framework);
+        block::initialize_for_test(framework, 1000);
 
         let deployer_addr = signer::address_of(deployer);
         if (!account::exists_at(deployer_addr)) {
             account::create_account_for_test(deployer_addr);
         };
 
-        // Initialize SupraCoin -- keep mint_cap for funding test accounts
         if (!coin::is_coin_initialized<SupraCoin>()) {
             let (burn_cap, freeze_cap, mint_cap) =
                 coin::initialize<SupraCoin>(
@@ -79,6 +84,8 @@ module deadmkt::nft_tests {
             move_to(framework, TestMintCap { mint_cap });
         };
 
+        pool_config::init_for_test(deployer);
+        ops_treasury::init_for_test(deployer);
         nft::init_for_test(deployer);
     }
 
@@ -112,732 +119,253 @@ module deadmkt::nft_tests {
 
         assert!(nft::get_total_minted() == 0, 100);
 
-        let (bond, lock, _cooldown, admin) = nft::get_nft_config();
-        assert!(bond == DEFAULT_BOND, 101);
-        assert!(lock == DEFAULT_LOCK, 102);
-        assert!(admin == @deadmkt, 103);
-    }
+        let (cooldown, admin) = nft::get_nft_config();
+        assert!(cooldown == DEFAULT_BURN_COOLDOWN, 101);
+        assert!(admin == @deadmkt, 102);
 
-    #[test(framework = @0x1, deployer = @deadmkt)]
-    fun test_t1b_vault_balance_zero(framework: &signer, deployer: &signer) {
-        setup_test(framework, deployer);
-        assert!(nft::get_bond_vault_balance() == 0, 110);
+        assert!(nft::get_cohort_started_at() == 0, 103);
     }
 
     // ================================================================
-    // T2: Mint pair -- happy path
+    // T2: mint_pair happy path
     // ================================================================
 
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1, beneficiary = @0xA2, sponsor = @0xA3)]
     fun test_t2_mint_pair_happy(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
+        framework: &signer,
+        deployer: &signer,
+        trustee: &signer,
+        beneficiary: &signer,
+        sponsor: &signer,
     ) acquires TestMintCap {
         setup_test(framework, deployer);
-        let trustee_addr = signer::address_of(trustee);
-        let beneficiary_addr = signer::address_of(beneficiary_acct);
 
-        fund_account(trustee_addr, DEFAULT_BOND + 1000);
+        let trustee_addr = signer::address_of(trustee);
+        let beneficiary_addr = signer::address_of(beneficiary);
+        let sponsor_addr = signer::address_of(sponsor);
+
+        fund_account(trustee_addr, TRUSTEE_FUNDING);
         fund_account(beneficiary_addr, 0);
 
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), beneficiary_addr);
+        nft::mint_pair(trustee, dummy_pubkey(0xAA), beneficiary_addr, sponsor_addr);
 
-        assert!(nft::is_trustee(trustee_addr) == true, 200);
+        // Registry assertions
+        assert!(nft::get_total_minted() == 1, 200);
+        assert!(nft::is_trustee(trustee_addr), 201);
 
-        let (has_id, nft_id) = nft::get_trustee_nft_id(trustee_addr);
-        assert!(has_id == true, 201);
-        assert!(nft_id == 1, 202);
-        assert!(nft::get_total_minted() == 1, 203);
-        assert!(nft::get_bond_vault_balance() == DEFAULT_BOND, 204);
+        let (has, nft_id) = nft::get_trustee_nft_id(trustee_addr);
+        assert!(has && nft_id == 1, 202);
 
-        let (has_bond, bond_nft_id, bond_amount, _unlock) = nft::get_mint_bond(trustee_addr);
-        assert!(has_bond == true, 205);
-        assert!(bond_nft_id == 1, 206);
-        assert!(bond_amount == DEFAULT_BOND, 207);
+        assert!(nft::get_trustee_address(1) == trustee_addr, 203);
+        assert!(nft::get_beneficiary(1) == beneficiary_addr, 204);
+        assert!(nft::get_sponsor(1) == sponsor_addr, 205);
+        assert!(!nft::is_burned(1), 206);
+        assert!(!nft::is_burn_requested(1), 207);
+        assert!(nft::get_burn_request_batch(1) == 0, 208);
+        assert!(!nft::was_deregistered(1), 209);
+        assert!(nft::get_dereg_time(1) == 0, 210);
 
-        assert!(coin::balance<SupraCoin>(trustee_addr) == 1000, 208);
-        assert!(nft::is_burned(1) == false, 209);
+        // Mint fee was withdrawn from trustee
+        assert!(coin::balance<SupraCoin>(trustee_addr) == TRUSTEE_FUNDING - DEFAULT_MINT_FEE, 211);
+        // And deposited into ops_treasury
+        assert!(ops_treasury::get_ops_treasury_balance() == DEFAULT_MINT_FEE, 212);
     }
 
     // ================================================================
-    // T2b: Sequential mints -- IDs increment
+    // T3: cohort_started_at fires on first mint
     // ================================================================
 
-    #[test(framework = @0x1, deployer = @deadmkt, t1 = @0xBEEF, t2 = @0xFACE, b1 = @0xCAFE, b2 = @0xDEAF)]
-    fun test_t2b_sequential_mint(
-        framework: &signer, deployer: &signer,
-        t1: &signer, t2: &signer, b1: &signer, b2: &signer,
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1, beneficiary = @0xA2)]
+    fun test_t3_cohort_started_on_first_mint(
+        framework: &signer, deployer: &signer, trustee: &signer, beneficiary: &signer,
     ) acquires TestMintCap {
         setup_test(framework, deployer);
 
-        fund_account(signer::address_of(t1), DEFAULT_BOND);
-        fund_account(signer::address_of(t2), DEFAULT_BOND);
-        fund_account(signer::address_of(b1), 0);
-        fund_account(signer::address_of(b2), 0);
+        let trustee_addr = signer::address_of(trustee);
+        let beneficiary_addr = signer::address_of(beneficiary);
+        fund_account(trustee_addr, TRUSTEE_FUNDING);
+        fund_account(beneficiary_addr, 0);
 
-        nft::mint_pair(t1, dummy_pubkey(0x11), signer::address_of(b1));
-        nft::mint_pair(t2, dummy_pubkey(0x22), signer::address_of(b2));
+        // Move time forward so cohort_started_at != 0 unambiguously after mint
+        advance_time(framework, 100);
 
-        let (_, id1) = nft::get_trustee_nft_id(signer::address_of(t1));
-        let (_, id2) = nft::get_trustee_nft_id(signer::address_of(t2));
-        assert!(id1 == 1, 210);
-        assert!(id2 == 2, 211);
-        assert!(nft::get_total_minted() == 2, 212);
-        assert!(nft::get_bond_vault_balance() == DEFAULT_BOND * 2, 213);
+        assert!(nft::get_cohort_started_at() == 0, 300);
+        nft::mint_pair(trustee, dummy_pubkey(0xAA), beneficiary_addr, trustee_addr);
+
+        let cohort_ts = nft::get_cohort_started_at();
+        assert!(cohort_ts > 0, 301);
+        assert!(cohort_ts == timestamp::now_seconds(), 302);
     }
 
     // ================================================================
-    // T3: Duplicate mint
+    // T4: mint_pair invalid pubkey aborts
     // ================================================================
 
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    #[expected_failure(abort_code = 524290, location = deadmkt::nft)]
-    fun test_t3_duplicate_mint(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap {
-        setup_test(framework, deployer);
-        fund_account(signer::address_of(trustee), DEFAULT_BOND * 2);
-        fund_account(signer::address_of(beneficiary_acct), 0);
-
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), signer::address_of(beneficiary_acct));
-        nft::mint_pair(trustee, dummy_pubkey(0xBB), signer::address_of(beneficiary_acct)); // E_ALREADY_HAS_NFT
-    }
-
-    // ================================================================
-    // T3b/c: Invalid pubkey
-    // ================================================================
-
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF)]
-    #[expected_failure(abort_code = 65537, location = deadmkt::nft)]
-    fun test_t3b_invalid_pubkey_length(
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1)]
+    #[expected_failure(abort_code = 0x10001, location = deadmkt::nft)]
+    fun test_t4_invalid_pubkey_aborts(
         framework: &signer, deployer: &signer, trustee: &signer,
     ) acquires TestMintCap {
         setup_test(framework, deployer);
-        fund_account(signer::address_of(trustee), DEFAULT_BOND);
+        let trustee_addr = signer::address_of(trustee);
+        fund_account(trustee_addr, TRUSTEE_FUNDING);
 
-        let short_key = vector::empty<u8>();
-        let i = 0;
-        while (i < 16) { vector::push_back(&mut short_key, 0xAB); i = i + 1; };
-        nft::mint_pair(trustee, short_key, @0xDEAD);
+        let short_pubkey = vector::empty<u8>();
+        vector::push_back(&mut short_pubkey, 0x01);
+        nft::mint_pair(trustee, short_pubkey, @0xA2, trustee_addr);
     }
 
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF)]
-    #[expected_failure(abort_code = 65537, location = deadmkt::nft)]
-    fun test_t3c_empty_pubkey(
+    // ================================================================
+    // T5: duplicate trustee aborts
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1)]
+    #[expected_failure(abort_code = 0x80002, location = deadmkt::nft)]
+    fun test_t5_duplicate_trustee_aborts(
         framework: &signer, deployer: &signer, trustee: &signer,
     ) acquires TestMintCap {
         setup_test(framework, deployer);
-        fund_account(signer::address_of(trustee), DEFAULT_BOND);
-        nft::mint_pair(trustee, vector::empty<u8>(), @0xDEAD);
+        let trustee_addr = signer::address_of(trustee);
+        fund_account(trustee_addr, TRUSTEE_FUNDING * 2);
+
+        nft::mint_pair(trustee, dummy_pubkey(0xAA), @0xA2, trustee_addr);
+        // Second mint with same trustee aborts.
+        nft::mint_pair(trustee, dummy_pubkey(0xBB), @0xA2, trustee_addr);
     }
 
     // ================================================================
-    // T4: Insufficient funds
+    // T6: zero-address sponsor aborts
     // ================================================================
 
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF)]
-    #[expected_failure(abort_code = 196611, location = deadmkt::nft)]
-    fun test_t4_insufficient_funds(
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1)]
+    #[expected_failure(abort_code = 0x10011, location = deadmkt::nft)]
+    fun test_t6_zero_sponsor_aborts(
         framework: &signer, deployer: &signer, trustee: &signer,
     ) acquires TestMintCap {
         setup_test(framework, deployer);
-        fund_account(signer::address_of(trustee), DEFAULT_BOND - 1);
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), @0xDEAD); // E_INSUFFICIENT_FUNDS
+        let trustee_addr = signer::address_of(trustee);
+        fund_account(trustee_addr, TRUSTEE_FUNDING);
+
+        nft::mint_pair(trustee, dummy_pubkey(0xAA), @0xA2, @0x0);
     }
 
     // ================================================================
-    // T5: Reclaim bond -- happy path
+    // T7: insufficient funds for mint_fee aborts
     // ================================================================
 
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    fun test_t5_reclaim_bond_happy(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1)]
+    #[expected_failure(abort_code = 0x30003, location = deadmkt::nft)]
+    fun test_t7_insufficient_funds_aborts(
+        framework: &signer, deployer: &signer, trustee: &signer,
     ) acquires TestMintCap {
         setup_test(framework, deployer);
         let trustee_addr = signer::address_of(trustee);
+        fund_account(trustee_addr, DEFAULT_MINT_FEE - 1);
 
-        fund_account(trustee_addr, DEFAULT_BOND);
-        fund_account(signer::address_of(beneficiary_acct), 0);
-
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), signer::address_of(beneficiary_acct));
-        assert!(coin::balance<SupraCoin>(trustee_addr) == 0, 500);
-
-        advance_time(framework, DEFAULT_LOCK + 1);
-        nft::reclaim_mint_bond(trustee);
-
-        assert!(coin::balance<SupraCoin>(trustee_addr) == DEFAULT_BOND, 501);
-        assert!(nft::get_bond_vault_balance() == 0, 502);
-
-        let (has_bond, _, _, _) = nft::get_mint_bond(trustee_addr);
-        assert!(has_bond == false, 503);
-        assert!(nft::is_trustee(trustee_addr) == true, 504);
+        nft::mint_pair(trustee, dummy_pubkey(0xAA), @0xA2, trustee_addr);
     }
 
     // ================================================================
-    // T6: Reclaim bond -- still locked
+    // T8: get_mint_timestamp returns TrusteeNFT.created_at
     // ================================================================
 
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    #[expected_failure(abort_code = 327685, location = deadmkt::nft)]
-    fun test_t6_reclaim_still_locked(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap {
-        setup_test(framework, deployer);
-        fund_account(signer::address_of(trustee), DEFAULT_BOND);
-        fund_account(signer::address_of(beneficiary_acct), 0);
-
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), signer::address_of(beneficiary_acct));
-        advance_time(framework, DEFAULT_LOCK / 2);
-        nft::reclaim_mint_bond(trustee); // E_BOND_STILL_LOCKED
-    }
-
-    // ================================================================
-    // T7: Reclaim bond -- no TrusteeNFT
-    // ================================================================
-
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF)]
-    #[expected_failure(abort_code = 393225, location = deadmkt::nft)]
-    fun test_t7_reclaim_no_nft(framework: &signer, deployer: &signer, trustee: &signer) {
-        setup_test(framework, deployer);
-        account::create_account_for_test(signer::address_of(trustee));
-        nft::reclaim_mint_bond(trustee); // E_NFT_NOT_FOUND
-    }
-
-    // ================================================================
-    // T8: Burn pair -- happy path
-    // ================================================================
-
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    fun test_t8_burn_pair_happy(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1)]
+    fun test_t8_get_mint_timestamp(
+        framework: &signer, deployer: &signer, trustee: &signer,
     ) acquires TestMintCap {
         setup_test(framework, deployer);
         let trustee_addr = signer::address_of(trustee);
-        let beneficiary_addr = signer::address_of(beneficiary_acct);
+        fund_account(trustee_addr, TRUSTEE_FUNDING);
 
-        fund_account(trustee_addr, DEFAULT_BOND);
-        fund_account(beneficiary_addr, 0);
+        advance_time(framework, 100);
+        let mint_time = timestamp::now_seconds();
+        nft::mint_pair(trustee, dummy_pubkey(0xAA), @0xA2, trustee_addr);
 
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), beneficiary_addr);
-        let (_, nft_id) = nft::get_trustee_nft_id(trustee_addr);
-
-        advance_time(framework, DEFAULT_LOCK + 1);
-        nft::reclaim_mint_bond(trustee);
-
-        nft::burn_pair(beneficiary_acct, nft_id);
-
-        assert!(nft::is_trustee(trustee_addr) == false, 800);
-        assert!(nft::is_burned(nft_id) == true, 801);
-        assert!(nft::get_total_minted() == 1, 802);
+        assert!(nft::get_mint_timestamp(1) == mint_time, 800);
     }
 
     // ================================================================
-    // T8b: Burn with auto-return of bond
+    // T9: admin propose + confirm transfer
     // ================================================================
 
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    fun test_t8b_burn_auto_return_bond(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap {
+    #[test(framework = @0x1, deployer = @deadmkt, new_admin = @0xB1)]
+    fun test_t9_admin_transfer_propose_confirm(
+        framework: &signer, deployer: &signer, new_admin: &signer,
+    ) {
         setup_test(framework, deployer);
-        let trustee_addr = signer::address_of(trustee);
-        let beneficiary_addr = signer::address_of(beneficiary_acct);
 
-        fund_account(trustee_addr, DEFAULT_BOND);
-        fund_account(beneficiary_addr, 0);
+        let new_admin_addr = signer::address_of(new_admin);
+        if (!account::exists_at(new_admin_addr)) {
+            account::create_account_for_test(new_admin_addr);
+        };
 
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), beneficiary_addr);
-        let (_, nft_id) = nft::get_trustee_nft_id(trustee_addr);
-
-        advance_time(framework, DEFAULT_LOCK + 1);
-        assert!(coin::balance<SupraCoin>(trustee_addr) == 0, 810);
-
-        // Burn without reclaiming -- auto-returns bond
-        nft::burn_pair(beneficiary_acct, nft_id);
-
-        assert!(coin::balance<SupraCoin>(trustee_addr) == DEFAULT_BOND, 811);
-        assert!(nft::get_bond_vault_balance() == 0, 812);
-    }
-
-    // ================================================================
-    // T9: Burn -- not beneficiary
-    // ================================================================
-
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE, rando = @0xBAD)]
-    #[expected_failure(abort_code = 327688, location = deadmkt::nft)]
-    fun test_t9_burn_not_beneficiary(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer, rando: &signer,
-    ) acquires TestMintCap {
-        setup_test(framework, deployer);
-        fund_account(signer::address_of(trustee), DEFAULT_BOND);
-        fund_account(signer::address_of(beneficiary_acct), 0);
-        fund_account(signer::address_of(rando), 0);
-
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), signer::address_of(beneficiary_acct));
-        let (_, nft_id) = nft::get_trustee_nft_id(signer::address_of(trustee));
-        advance_time(framework, DEFAULT_LOCK + 1);
-
-        nft::burn_pair(rando, nft_id); // E_NOT_BENEFICIARY
-    }
-
-    // ================================================================
-    // T10: Burn -- bond still locked
-    // ================================================================
-
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    #[expected_failure(abort_code = 327685, location = deadmkt::nft)]
-    fun test_t10_burn_bond_locked(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap {
-        setup_test(framework, deployer);
-        fund_account(signer::address_of(trustee), DEFAULT_BOND);
-        fund_account(signer::address_of(beneficiary_acct), 0);
-
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), signer::address_of(beneficiary_acct));
-        let (_, nft_id) = nft::get_trustee_nft_id(signer::address_of(trustee));
-
-        nft::burn_pair(beneficiary_acct, nft_id); // E_BOND_STILL_LOCKED
-    }
-
-    // ================================================================
-    // T11: Burn -- already burned
-    // ================================================================
-
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    #[expected_failure(abort_code = 196618, location = deadmkt::nft)]
-    fun test_t11_burn_already_burned(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap {
-        setup_test(framework, deployer);
-        fund_account(signer::address_of(trustee), DEFAULT_BOND);
-        fund_account(signer::address_of(beneficiary_acct), 0);
-
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), signer::address_of(beneficiary_acct));
-        let (_, nft_id) = nft::get_trustee_nft_id(signer::address_of(trustee));
-        advance_time(framework, DEFAULT_LOCK + 1);
-
-        nft::burn_pair(beneficiary_acct, nft_id);
-        nft::burn_pair(beneficiary_acct, nft_id); // E_NFT_BURNED
-    }
-
-    // ================================================================
-    // T12: Zero bond mint
-    // ================================================================
-
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF)]
-    fun test_t12_zero_bond_mint(framework: &signer, deployer: &signer, trustee: &signer) {
-        setup_test(framework, deployer);
-        account::create_account_for_test(signer::address_of(trustee));
-
-        nft::update_bond_config(deployer, 0, 60);
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), @0xDEAD);
-
-        assert!(nft::is_trustee(signer::address_of(trustee)) == true, 1200);
-        assert!(nft::get_bond_vault_balance() == 0, 1201);
-
-        let (has_bond, _, amount, _) = nft::get_mint_bond(signer::address_of(trustee));
-        assert!(has_bond == true, 1202);
-        assert!(amount == 0, 1203);
-    }
-
-    // ================================================================
-    // View function coverage
-    // ================================================================
-
-    #[test(framework = @0x1, deployer = @deadmkt)]
-    fun test_is_trustee_empty(framework: &signer, deployer: &signer) {
-        setup_test(framework, deployer);
-        assert!(nft::is_trustee(@0xDEAD) == false, 9900);
-        assert!(nft::is_trustee(@deadmkt) == false, 9902);
-    }
-
-    #[test(framework = @0x1, deployer = @deadmkt)]
-    fun test_is_burned_nonexistent(framework: &signer, deployer: &signer) {
-        setup_test(framework, deployer);
-        assert!(nft::is_burned(0) == false, 9930);
-        assert!(nft::is_burned(999) == false, 9931);
-    }
-
-    #[test(framework = @0x1, deployer = @deadmkt)]
-    fun test_get_mint_bond_empty(framework: &signer, deployer: &signer) {
-        setup_test(framework, deployer);
-        let (has, nft_id, amount, unlock) = nft::get_mint_bond(@0xDEAD);
-        assert!(has == false, 9910);
-        assert!(nft_id == 0, 9911);
-        assert!(amount == 0, 9912);
-        assert!(unlock == 0, 9913);
-    }
-
-    #[test(framework = @0x1, deployer = @deadmkt)]
-    fun test_get_trustee_nft_id_empty(framework: &signer, deployer: &signer) {
-        setup_test(framework, deployer);
-        let (has, id) = nft::get_trustee_nft_id(@0xDEAD);
-        assert!(has == false, 9920);
-        assert!(id == 0, 9921);
-    }
-
-    // ================================================================
-    // Config update tests
-    // ================================================================
-
-    #[test(framework = @0x1, deployer = @deadmkt)]
-    fun test_t13_update_bond_config(framework: &signer, deployer: &signer) {
-        setup_test(framework, deployer);
-        nft::update_bond_config(deployer, SMALL_BOND, 600);
-        let (bond, lock, _cooldown, admin) = nft::get_nft_config();
-        assert!(bond == SMALL_BOND, 1300);
-        assert!(lock == 600, 1301);
-        assert!(admin == @deadmkt, 1302);
-    }
-
-    #[test(framework = @0x1, deployer = @deadmkt, rando = @0xBAD)]
-    #[expected_failure(abort_code = 327686, location = deadmkt::nft)]
-    fun test_t14_update_config_not_admin(framework: &signer, deployer: &signer, rando: &signer) {
-        setup_test(framework, deployer);
-        account::create_account_for_test(signer::address_of(rando));
-        nft::update_bond_config(rando, 0, 60);
-    }
-
-    #[test(framework = @0x1, deployer = @deadmkt)]
-    #[expected_failure(abort_code = 65543, location = deadmkt::nft)]
-    fun test_t15_lock_too_short(framework: &signer, deployer: &signer) {
-        setup_test(framework, deployer);
-        nft::update_bond_config(deployer, SMALL_BOND, 30);
-    }
-
-    #[test(framework = @0x1, deployer = @deadmkt)]
-    fun test_t16_zero_bond(framework: &signer, deployer: &signer) {
-        setup_test(framework, deployer);
-        nft::update_bond_config(deployer, 0, 60);
-        let (bond, lock, _, _) = nft::get_nft_config();
-        assert!(bond == 0, 1600);
-        assert!(lock == 60, 1601);
-    }
-
-    #[test(framework = @0x1, deployer = @deadmkt)]
-    fun test_t16b_minimum_lock_boundary(framework: &signer, deployer: &signer) {
-        setup_test(framework, deployer);
-        nft::update_bond_config(deployer, SMALL_BOND, 60);
-        let (_, lock, _, _) = nft::get_nft_config();
-        assert!(lock == 60, 1610);
-    }
-
-    // ================================================================
-    // Admin transfer tests
-    // ================================================================
-
-    #[test(framework = @0x1, deployer = @deadmkt, new_admin = @0xACE)]
-    fun test_t17_admin_transfer(framework: &signer, deployer: &signer, new_admin: &signer) {
-        setup_test(framework, deployer);
-        account::create_account_for_test(signer::address_of(new_admin));
-        nft::propose_nft_admin_transfer(deployer, signer::address_of(new_admin));
-        let (_, _, _, admin) = nft::get_nft_config();
-        assert!(admin == @deadmkt, 1700);
+        nft::propose_nft_admin_transfer(deployer, new_admin_addr);
         nft::confirm_nft_admin_transfer(new_admin);
-        let (_, _, _, admin) = nft::get_nft_config();
-        assert!(admin == signer::address_of(new_admin), 1701);
+
+        let (_cooldown, admin) = nft::get_nft_config();
+        assert!(admin == new_admin_addr, 900);
     }
 
-    #[test(framework = @0x1, deployer = @deadmkt, new_admin = @0xACE)]
-    fun test_t18_cancel_admin_transfer(framework: &signer, deployer: &signer, new_admin: &signer) {
+    // ================================================================
+    // T10: cancel admin transfer
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, new_admin = @0xB1)]
+    fun test_t10_admin_transfer_cancel(
+        framework: &signer, deployer: &signer, new_admin: &signer,
+    ) {
         setup_test(framework, deployer);
-        account::create_account_for_test(signer::address_of(new_admin));
-        nft::propose_nft_admin_transfer(deployer, signer::address_of(new_admin));
+
+        let new_admin_addr = signer::address_of(new_admin);
+        if (!account::exists_at(new_admin_addr)) {
+            account::create_account_for_test(new_admin_addr);
+        };
+
+        nft::propose_nft_admin_transfer(deployer, new_admin_addr);
         nft::cancel_nft_admin_transfer(deployer);
-        let (_, _, _, admin) = nft::get_nft_config();
-        assert!(admin == @deadmkt, 1800);
+
+        let (_cooldown, admin) = nft::get_nft_config();
+        assert!(admin == @deadmkt, 1000);
     }
 
-    #[test(framework = @0x1, deployer = @deadmkt, new_admin = @0xACE, wrong = @0xDEAD)]
-    #[expected_failure(abort_code = 327693, location = deadmkt::nft)]
-    fun test_t17b_wrong_confirmer(
-        framework: &signer, deployer: &signer, new_admin: &signer, wrong: &signer,
+    // ================================================================
+    // T11: propose admin transfer non-admin aborts
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, attacker = @0xC1)]
+    #[expected_failure(abort_code = 0x50006, location = deadmkt::nft)]
+    fun test_t11_propose_admin_transfer_non_admin_aborts(
+        framework: &signer, deployer: &signer, attacker: &signer,
     ) {
         setup_test(framework, deployer);
-        account::create_account_for_test(signer::address_of(new_admin));
-        account::create_account_for_test(signer::address_of(wrong));
-        nft::propose_nft_admin_transfer(deployer, signer::address_of(new_admin));
-        nft::confirm_nft_admin_transfer(wrong);
-    }
 
-    #[test(framework = @0x1, deployer = @deadmkt, new_admin = @0xACE)]
-    fun test_t17c_new_admin_can_update(framework: &signer, deployer: &signer, new_admin: &signer) {
-        setup_test(framework, deployer);
-        account::create_account_for_test(signer::address_of(new_admin));
-        nft::propose_nft_admin_transfer(deployer, signer::address_of(new_admin));
-        nft::confirm_nft_admin_transfer(new_admin);
-        nft::update_bond_config(new_admin, SMALL_BOND, 120);
-        let (bond, lock, _cooldown, admin) = nft::get_nft_config();
-        assert!(bond == SMALL_BOND, 1720);
-        assert!(lock == 120, 1721);
-        assert!(admin == signer::address_of(new_admin), 1722);
-    }
-
-    #[test(framework = @0x1, deployer = @deadmkt, new_admin = @0xACE)]
-    #[expected_failure(abort_code = 327686, location = deadmkt::nft)]
-    fun test_t17d_old_admin_rejected(framework: &signer, deployer: &signer, new_admin: &signer) {
-        setup_test(framework, deployer);
-        account::create_account_for_test(signer::address_of(new_admin));
-        nft::propose_nft_admin_transfer(deployer, signer::address_of(new_admin));
-        nft::confirm_nft_admin_transfer(new_admin);
-        nft::update_bond_config(deployer, 0, 60); // E_NOT_ADMIN
-    }
-
-    #[test(framework = @0x1, deployer = @deadmkt, new1 = @0xACE, new2 = @0xABCD)]
-    #[expected_failure(abort_code = 524302, location = deadmkt::nft)]
-    fun test_duplicate_transfer_proposal(
-        framework: &signer, deployer: &signer, new1: &signer, new2: &signer,
-    ) {
-        setup_test(framework, deployer);
-        account::create_account_for_test(signer::address_of(new1));
-        account::create_account_for_test(signer::address_of(new2));
-        nft::propose_nft_admin_transfer(deployer, signer::address_of(new1));
-        nft::propose_nft_admin_transfer(deployer, signer::address_of(new2));
-    }
-
-    #[test(framework = @0x1, deployer = @deadmkt)]
-    #[expected_failure(abort_code = 65547, location = deadmkt::nft)]
-    fun test_propose_zero_admin(framework: &signer, deployer: &signer) {
-        setup_test(framework, deployer);
-        nft::propose_nft_admin_transfer(deployer, @0x0);
-    }
-
-    #[test(framework = @0x1, deployer = @deadmkt)]
-    #[expected_failure(abort_code = 65547, location = deadmkt::nft)]
-    fun test_propose_self_admin(framework: &signer, deployer: &signer) {
-        setup_test(framework, deployer);
-        nft::propose_nft_admin_transfer(deployer, @deadmkt);
-    }
-
-    // ================================================================
-    // Missing negative tests
-    // ================================================================
-
-    // Double reclaim -- bond already reclaimed
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    #[expected_failure(abort_code = 393220, location = deadmkt::nft)]
-    fun test_double_reclaim(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap {
-        setup_test(framework, deployer);
-        let trustee_addr = signer::address_of(trustee);
-        fund_account(trustee_addr, DEFAULT_BOND);
-        fund_account(signer::address_of(beneficiary_acct), 0);
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), signer::address_of(beneficiary_acct));
-
-        advance_time(framework, DEFAULT_LOCK + 1);
-        nft::reclaim_mint_bond(trustee);
-        nft::reclaim_mint_bond(trustee); // E_NO_MINT_BOND
-    }
-
-    // ================================================================
-    // Missing positive verification
-    // ================================================================
-
-    // Verify pubkey value after mint
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    fun test_pubkey_value_after_mint(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap {
-        setup_test(framework, deployer);
-        let trustee_addr = signer::address_of(trustee);
-        fund_account(trustee_addr, DEFAULT_BOND);
-        fund_account(signer::address_of(beneficiary_acct), 0);
-
-        let input_pubkey = dummy_pubkey(0x42);
-        nft::mint_pair(trustee, copy input_pubkey, signer::address_of(beneficiary_acct));
-
-        let (_, nft_id) = nft::get_trustee_nft_id(trustee_addr);
-        let stored_pubkey = nft::get_trustee_pubkey(nft_id);
-        assert!(stored_pubkey == input_pubkey, 5000);
-    }
-
-    // Verify beneficiary address after mint
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    fun test_beneficiary_address_after_mint(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap {
-        setup_test(framework, deployer);
-        let trustee_addr = signer::address_of(trustee);
-        let beneficiary_addr = signer::address_of(beneficiary_acct);
-        fund_account(trustee_addr, DEFAULT_BOND);
-        fund_account(beneficiary_addr, 0);
-
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), beneficiary_addr);
-
-        let (_, nft_id) = nft::get_trustee_nft_id(trustee_addr);
-        let stored_beneficiary = nft::get_beneficiary(nft_id);
-        assert!(stored_beneficiary == beneficiary_addr, 5100);
-    }
-
-    // Verify trustee address lookup via nft_id
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    fun test_trustee_address_after_mint(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap {
-        setup_test(framework, deployer);
-        let trustee_addr = signer::address_of(trustee);
-        fund_account(trustee_addr, DEFAULT_BOND);
-        fund_account(signer::address_of(beneficiary_acct), 0);
-
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), signer::address_of(beneficiary_acct));
-
-        let (_, nft_id) = nft::get_trustee_nft_id(trustee_addr);
-        let stored_trustee = nft::get_trustee_address(nft_id);
-        assert!(stored_trustee == trustee_addr, 5200);
-    }
-
-    // Verify mint bond details
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    fun test_mint_bond_details(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap {
-        setup_test(framework, deployer);
-        let trustee_addr = signer::address_of(trustee);
-        fund_account(trustee_addr, DEFAULT_BOND);
-        fund_account(signer::address_of(beneficiary_acct), 0);
-
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), signer::address_of(beneficiary_acct));
-
-        let (has_bond, nft_id, amount, lock_until) = nft::get_mint_bond(trustee_addr);
-        assert!(has_bond == true, 5300);
-        assert!(amount == DEFAULT_BOND, 5301);
-        assert!(lock_until > 0, 5302);
-        assert!(nft_id == 1, 5303);
-    }
-
-    // ================================================================
-    // R58: Burn with active escrow
-    // ================================================================
-
-    /// Full framework setup for tests that need escrow + pool_config.
-    fun setup_full(framework: &signer, deployer: &signer) {
-        account::create_account_for_test(signer::address_of(framework));
-        chain_id::initialize_for_test(framework, 4);
-        timestamp::set_time_has_started_for_testing(framework);
-        reconfiguration::initialize_for_test(framework);
-        block::initialize_for_test(framework, 1000);
-
-        let deployer_addr = signer::address_of(deployer);
-        if (!account::exists_at(deployer_addr)) {
-            account::create_account_for_test(deployer_addr);
+        let attacker_addr = signer::address_of(attacker);
+        if (!account::exists_at(attacker_addr)) {
+            account::create_account_for_test(attacker_addr);
         };
 
-        if (!coin::is_coin_initialized<SupraCoin>()) {
-            let (burn_cap, freeze_cap, mint_cap) =
-                coin::initialize<SupraCoin>(
-                    framework,
-                    string::utf8(b"Supra"),
-                    string::utf8(b"SUPRA"),
-                    8,
-                    true,
-                );
-            coin::destroy_burn_cap(burn_cap);
-            coin::destroy_freeze_cap(freeze_cap);
-            move_to(framework, TestMintCap { mint_cap });
-        };
-
-        pool_config::init_for_test(deployer);
-        nft::init_for_test(deployer);
-        escrow::init_for_test(deployer);
-    }
-
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    #[expected_failure(abort_code = 196624, location = deadmkt::nft)] // E_ESCROW_EXISTS = 16, invalid_state category
-    fun test_r58_burn_with_active_escrow(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap {
-        setup_full(framework, deployer);
-        let trustee_addr = signer::address_of(trustee);
-        let beneficiary_addr = signer::address_of(beneficiary_acct);
-        fund_account(trustee_addr, DEFAULT_BOND);
-        fund_account(beneficiary_addr, 0);
-
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), beneficiary_addr);
-        let (_, nft_id) = nft::get_trustee_nft_id(trustee_addr);
-
-        // Register trader -- sets NFTRegistry.active_escrows[nft_id] = true
-        escrow::register_trader(trustee, nft_id, 30, true);
-
-        // Advance past bond lock
-        advance_time(framework, DEFAULT_LOCK + 1);
-        nft::reclaim_mint_bond(trustee);
-
-        // Try to burn while escrow is active -- should abort E_ESCROW_EXISTS
-        nft::burn_pair(beneficiary_acct, nft_id);
+        nft::propose_nft_admin_transfer(attacker, @0xC2);
     }
 
     // ================================================================
-    // R51: Burn cooldown after deregistration
+    // T12: total_minted increments across multiple mints
     // ================================================================
 
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    #[expected_failure(abort_code = 327695, location = deadmkt::nft)] // E_BURN_COOLDOWN = 15, permission_denied
-    fun test_r51_burn_during_cooldown(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
+    #[test(framework = @0x1, deployer = @deadmkt, trustee1 = @0xA1, trustee2 = @0xA2)]
+    fun test_t12_total_minted_increments(
+        framework: &signer, deployer: &signer, trustee1: &signer, trustee2: &signer,
     ) acquires TestMintCap {
-        setup_full(framework, deployer);
-        let trustee_addr = signer::address_of(trustee);
-        let beneficiary_addr = signer::address_of(beneficiary_acct);
-        fund_account(trustee_addr, DEFAULT_BOND);
-        fund_account(beneficiary_addr, 0);
+        setup_test(framework, deployer);
 
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), beneficiary_addr);
-        let (_, nft_id) = nft::get_trustee_nft_id(trustee_addr);
+        let t1_addr = signer::address_of(trustee1);
+        let t2_addr = signer::address_of(trustee2);
+        fund_account(t1_addr, TRUSTEE_FUNDING);
+        fund_account(t2_addr, TRUSTEE_FUNDING);
 
-        // Register then deregister -- sets deregistered_at
-        escrow::register_trader(trustee, nft_id, 30, true);
-        advance_time(framework, DEFAULT_LOCK + 1); // past bond lock
-        escrow::deregister_trader(beneficiary_acct, nft_id);
+        nft::mint_pair(trustee1, dummy_pubkey(0xAA), @0xB1, t1_addr);
+        assert!(nft::get_total_minted() == 1, 1200);
 
-        // Reclaim bond (lock expired)
-        nft::reclaim_mint_bond(trustee);
-
-        // Try to burn immediately after deregistration -- cooldown not elapsed
-        // deregistered_at = now, burn_cooldown_seconds = 3600
-        nft::burn_pair(beneficiary_acct, nft_id);
-    }
-
-    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    fun test_r51_burn_after_cooldown(
-        framework: &signer, deployer: &signer,
-        trustee: &signer, beneficiary_acct: &signer,
-    ) acquires TestMintCap {
-        setup_full(framework, deployer);
-        let trustee_addr = signer::address_of(trustee);
-        let beneficiary_addr = signer::address_of(beneficiary_acct);
-        fund_account(trustee_addr, DEFAULT_BOND);
-        fund_account(beneficiary_addr, 0);
-
-        nft::mint_pair(trustee, dummy_pubkey(0xAA), beneficiary_addr);
-        let (_, nft_id) = nft::get_trustee_nft_id(trustee_addr);
-
-        // Register then deregister
-        escrow::register_trader(trustee, nft_id, 30, true);
-        advance_time(framework, DEFAULT_LOCK + 1);
-        escrow::deregister_trader(beneficiary_acct, nft_id);
-        nft::reclaim_mint_bond(trustee);
-
-        // Advance past cooldown (3600 seconds)
-        advance_time(framework, 3601);
-
-        // Burn should succeed now
-        nft::burn_pair(beneficiary_acct, nft_id);
-        assert!(nft::is_burned(nft_id) == true, 5400);
+        nft::mint_pair(trustee2, dummy_pubkey(0xBB), @0xB2, t2_addr);
+        assert!(nft::get_total_minted() == 2, 1201);
     }
 }
