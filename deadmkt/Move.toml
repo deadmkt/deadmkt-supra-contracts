@@ -5,12 +5,14 @@ authors = ["DeadMKT"]
 
 # Combined single package. 7 modules: pool_config, nft, escrow, settlement,
 # tokens, exits, ops_treasury. Single publish -- no dependency ordering needed.
-# `deadmkt` = the DMKT13 reserved resource account (the publish target). The
-# documented publish command passes no --named-addresses override, so this
-# binding IS the deploy address -- keep it in sync with the deploy target.
-
+# `deadmkt` = the DMKT14 reserved resource account (the publish target; CLI
+# profile `dmkt14`). The documented publish command passes no
+# --named-addresses override, so this binding IS the deploy address -- keep it
+# in sync with the deploy target. DMKT14 is a fresh first-publish here, NOT an
+# upgrade of the abandoned DMKT13 package at 0x7bbf47b7...a55f (DMKT14 removes
+# the BeneficiaryNFT struct + several entry funcs -> upgrade-incompatible).
 [addresses]
-deadmkt = "0x7bbf47b7a9d5a94cd9aaccf5039dcd34647e521615db47a1d5b2141ccf00a55f"
+deadmkt = "0x79b2ad6fea72a9aed2ea4bb7ded31c2741d52d7777b92fbc83dd80a7862094a9"
 supra_addr = "0x186ba2ba88f4a14ca51f6ce42702c7ebdf6bfcf738d897cc98b986ded6f1219e"
 
 [dependencies.SupraFramework]
