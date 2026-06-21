@@ -25,16 +25,19 @@ supra move tool test --package-dir deadmkt
   - `settlement.move` -- settle_match entry function, market pairs
   - `pool_config.move` -- batch params, epoch, pool management
   - `tokens.move` -- Trippples token mint/burn/lock, VRF integration
-  - `exits.move` -- burn-exit orchestrator (request_burn_pair + execute_burn_pair)
+  - `exits.move` -- burn-exit orchestrator (single-call `burn_trustee_nft`)
   - `ops_treasury.move` -- self-funding SUPRA treasury (mint fees, burn refunds, dVRF top-ups)
 
 Each module has a matching `.spec.move` (formal specs) and `_tests.move` file.
 
 ## Contract
 
-Testnet: `0x7bbf47b7a9d5a94cd9aaccf5039dcd34647e521615db47a1d5b2141ccf00a55f` (DMKT13, live; DMKT12 until cutover)
+Deploy target (DMKT14, `Move.toml` `deadmkt`): `0x79b2ad6fea72a9aed2ea4bb7ded31c2741d52d7777b92fbc83dd80a7862094a9` (CLI profile `dmkt14`)
+Live on testnet: DMKT12 `0x9b8fd778b08131297d22b577c1f4e2f6ed85d04479cd73e0eb14bbf41fc6731c` (stays live until DMKT14 publishes)
 Chain: Supra Testnet (chain_id: 6)
 VRF: `0x186ba2ba88f4a14ca51f6ce42702c7ebdf6bfcf738d897cc98b986ded6f1219e`
+
+> DMKT14 removes the beneficiary NFT (single trustee NFT; trustee signs all exits; payout is off-chain). It is a **fresh first-publish** at the address above -- NOT an upgrade of the abandoned DMKT13 package at `0x7bbf47b7...a55f` (which was published but never cut over). Deploy checklist: `planning/current/DMKT14_POST_DEPLOY.md`.
 
 ## Token Decimals
 
