@@ -34,7 +34,8 @@ module deadmkt::nft {
     use aptos_std::table::{Self, Table};
 
     use deadmkt::ops_treasury;
-    use deadmkt::pool_config;
+    // (pool_config import dropped 2026-07-06: the cohort trigger now reads
+    // the registry's own unburned count, not live_nft_count -- H3.)
 
     // ================================================================
     // Friends
@@ -92,8 +93,14 @@ module deadmkt::nft {
         burned: Table<u64, bool>,                 // nft_id -> true if burned
         deregistered_at: Table<u64, u64>,         // R51: nft_id -> timestamp of last deregister_trader
         sponsors: Table<u64, address>,            // nft_id -> sponsor address (immutable post-mint)
-        cohort_started_at: u64,                   // timestamp of last N: 0 -> 1 transition (bootstrap lockout source)
+        cohort_started_at: u64,                   // timestamp of last unburned 0 -> 1 transition (bootstrap lockout source)
         total_minted: u64,                        // Only incremented, never decremented
+        // H3: burned counter. unburned = total_minted - burned_count is the
+        // membership count for ALL exit-side N (refund denominator, carve-out
+        // trigger) -- incremented at mint, decremented at the terminal burn,
+        // nowhere else (H7 lemma d: one increment site, one decrement site).
+        // live_nft_count (pool_config) remains a pool-sizing metric only.
+        burned_count: u64,
     }
 
     /// Admin-configurable parameters.
@@ -169,6 +176,7 @@ module deadmkt::nft {
             sponsors: table::new(),
             cohort_started_at: 0,           // set on first 0 -> 1 mint
             total_minted: 0,
+            burned_count: 0,
         });
 
         move_to(deployer, NftConfig {
@@ -232,17 +240,18 @@ module deadmkt::nft {
 
         // --- Cohort tracking (bootstrap lockout source) ---
         //
-        // If live_nft_count was 0 BEFORE this mint, this transitions N: 0 -> 1
-        // and starts a new cohort window. The mint count increments later when
-        // escrow::register_trader is called, but cohort_started_at fires here
-        // so that a burn cannot beat a fresh cohort by minting + requesting
-        // within the same block before any other NFT can mint in.
-        let live_now = pool_config::get_live_nft_count();
-        let cohort_started_flag = if (live_now == 0) {
+        // H3: keyed on the UNBURNED count (total_minted - burned_count), not
+        // the live (heartbeat) count. Unburned hits 0 only at genuine full
+        // wind-down -- exactly when a fresh bootstrap window should arm. The
+        // old live-count trigger could re-arm mid-cohort after a mass reap
+        // (the cohort-reset quirk, dead by construction now).
+        let cohort_started_flag = {
             let r = borrow_global_mut<NFTRegistry>(@deadmkt);
-            r.cohort_started_at = now;
-            true
-        } else { false };
+            if (r.total_minted == r.burned_count) {
+                r.cohort_started_at = now;
+                true
+            } else { false }
+        };
 
         // --- Assign NFT ID ---
 
@@ -386,6 +395,8 @@ module deadmkt::nft {
             move_from<TrusteeNFT>(trustee_addr);
 
         table::add(&mut registry.burned, nft_id, true);
+        // H3: the ONE decrement site of the unburned count (lemma d).
+        registry.burned_count = registry.burned_count + 1;
     }
 
     // ================================================================
@@ -451,6 +462,16 @@ module deadmkt::nft {
     #[view]
     public fun get_total_minted(): u64 acquires NFTRegistry {
         borrow_global<NFTRegistry>(@deadmkt).total_minted
+    }
+
+    // H3: unburned membership count = total_minted - burned_count. The N for
+    // ALL exit-side uses (refund denominator, carve-out trigger). A minted-
+    // but-never-heartbeat NFT counts; a reaped/deregistered one still counts
+    // until its terminal burn. Pool sizing keeps using live_nft_count.
+    #[view]
+    public fun get_unburned_count(): u64 acquires NFTRegistry {
+        let registry = borrow_global<NFTRegistry>(@deadmkt);
+        registry.total_minted - registry.burned_count
     }
 
     // Get NFT config: (burn_cooldown_seconds, admin).

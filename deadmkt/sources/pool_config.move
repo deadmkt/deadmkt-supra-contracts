@@ -1537,6 +1537,13 @@ module deadmkt::pool_config {
     }
 
     #[test_only]
+    /// Test helper: clear a block record (mirror of block_nft_for_test;
+    /// production removal is settlement::unblock_nft, admin-gated).
+    public fun remove_block_record_for_test(nft_id: u64) acquires BlockedRegistry {
+        remove_block_record(nft_id);
+    }
+
+    #[test_only]
     /// Test helper: write a quiet-clock stamp directly, standing in for a
     /// settlement::settle_match participation (which needs full signed-order
     /// fixtures). Used by the H2 quiet-gate boundary tests.

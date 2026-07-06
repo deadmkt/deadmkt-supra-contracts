@@ -163,9 +163,9 @@ module deadmkt::exits_tests {
     fun test_t1_views(framework: &signer, deployer: &signer) {
         setup_test(framework, deployer);
 
-        assert!(exits::get_bootstrap_n_threshold() == 5, 100);
         assert!(exits::get_bootstrap_grace_secs() == 86_400, 101);
-        // Before any mint: N=0 < 5 -- lockout active (the time check is also true).
+        // H3: time-only lockout. At t=0 with cohort_started_at=0 the window
+        // is still open -- locked.
         assert!(exits::is_bootstrap_locked(), 102);
     }
 
@@ -1027,5 +1027,215 @@ module deadmkt::exits_tests {
 
         assert!(coin::balance<SupraCoin>(trustee_addr) == trustee_before + committed, 2801);
         assert!(!tokens::has_pending_state(trustee_addr), 2802);
+    }
+
+    // ================================================================
+    // H3-1: bootstrap lockout is TIME-ONLY -- a sybil-filled 5-mint cohort
+    // cannot buy an early burn (the old N >= 5 escape is deleted)
+    // ================================================================
+
+    #[test(
+        framework = @0x1, deployer = @deadmkt,
+        t1 = @0xA1, t2 = @0xA2, t3 = @0xA3, t4 = @0xA4, t5 = @0xA5,
+        beneficiary = @0xB1,
+    )]
+    #[expected_failure(abort_code = 0x50007, location = deadmkt::exits)]
+    fun test_h3_sybil_cohort_still_time_locked(
+        framework: &signer, deployer: &signer,
+        t1: &signer, t2: &signer, t3: &signer, t4: &signer, t5: &signer,
+        beneficiary: &signer,
+    ) acquires TestMintCap {
+        setup_test(framework, deployer);
+        let ben_addr = signer::address_of(beneficiary);
+
+        let nft1 = mint_and_register(t1, 0x01, ben_addr);
+        let _ = mint_and_register(t2, 0x02, ben_addr);
+        let _ = mint_and_register(t3, 0x03, ben_addr);
+        let _ = mint_and_register(t4, 0x04, ben_addr);
+        let _ = mint_and_register(t5, 0x05, ben_addr);
+
+        // N = 5 (the old escape's threshold) but NO time has passed:
+        // still locked -- E_BOOTSTRAP_LOCKOUT (0x50007).
+        assert!(nft::get_unburned_count() == 5, 3000);
+        assert!(exits::is_bootstrap_locked(), 3001);
+        exits::burn_trustee_nft(t1, nft1, ben_addr);
+    }
+
+    // ================================================================
+    // H3-2: carve-out keys on UNBURNED count, not the live count. After a
+    // full deregister (live == 0) with two unburned NFTs, the first burner
+    // does NOT drain the treasury; the carve-out fires only at unburned==1.
+    // ================================================================
+
+    #[test(
+        framework = @0x1, deployer = @deadmkt,
+        t1 = @0xA1, t2 = @0xA2, beneficiary = @0xB1,
+    )]
+    fun test_h3_carveout_keys_on_unburned_not_live(
+        framework: &signer, deployer: &signer,
+        t1: &signer, t2: &signer, beneficiary: &signer,
+    ) acquires TestMintCap {
+        setup_test(framework, deployer);
+        let ben_addr = signer::address_of(beneficiary);
+        let t2_addr = signer::address_of(t2);
+
+        let nft1 = mint_and_register(t1, 0x01, ben_addr);
+        let nft2 = mint_and_register(t2, 0x02, ben_addr);
+        advance_time(framework, BOOTSTRAP_GRACE_SECS + 1);
+
+        // Both deregister: live count collapses to 0, unburned stays 2 --
+        // the exact mass-exit shape that used to hand the first burner the
+        // whole treasury (F3).
+        escrow::deregister_trader(t1, nft1);
+        escrow::deregister_trader(t2, nft2);
+        assert!(pool_config::get_live_nft_count() == 0, 3100);
+        assert!(nft::get_unburned_count() == 2, 3101);
+
+        let treasury_before = ops_treasury::get_ops_treasury_balance();
+        assert!(treasury_before == MINT_FEE * 2, 3102);
+
+        // First burn: n_before = 2 -> pro-rata/nominal path, NOT the
+        // carve-out. Treasury must NOT be drained.
+        exits::burn_trustee_nft(t1, nft1, ben_addr);
+        let treasury_mid = ops_treasury::get_ops_treasury_balance();
+        assert!(treasury_mid > 0, 3103);
+        assert!(nft::get_unburned_count() == 1, 3104);
+
+        // Second burn: unburned == 1 -> carve-out drains the residual.
+        let t2_before = coin::balance<SupraCoin>(t2_addr);
+        exits::burn_trustee_nft(t2, nft2, ben_addr);
+        assert!(ops_treasury::get_ops_treasury_balance() == 0, 3105);
+        assert!(coin::balance<SupraCoin>(t2_addr) == t2_before + treasury_mid, 3106);
+        assert!(nft::get_unburned_count() == 0, 3107);
+    }
+
+    // ================================================================
+    // H3-3 (I9): preview == execute for a DEREGISTERED NFT. The old
+    // live-count preview was off by one whenever the NFT wasn't in the
+    // heartbeat registry; both sides now read the unburned count.
+    // ================================================================
+
+    #[test(
+        framework = @0x1, deployer = @deadmkt,
+        t1 = @0xA1, t2 = @0xA2, t3 = @0xA3, t4 = @0xA4, t5 = @0xA5,
+        beneficiary = @0xB1,
+    )]
+    fun test_h3_preview_equals_execute_for_deregistered(
+        framework: &signer, deployer: &signer,
+        t1: &signer, t2: &signer, t3: &signer, t4: &signer, t5: &signer,
+        beneficiary: &signer,
+    ) acquires TestMintCap {
+        setup_test(framework, deployer);
+        let ben_addr = signer::address_of(beneficiary);
+        let t1_addr = signer::address_of(t1);
+
+        let nft1 = mint_and_register(t1, 0x01, ben_addr);
+        let _ = mint_and_register(t2, 0x02, ben_addr);
+        let _ = mint_and_register(t3, 0x03, ben_addr);
+        let _ = mint_and_register(t4, 0x04, ben_addr);
+        let _ = mint_and_register(t5, 0x05, ben_addr);
+        advance_time(framework, BOOTSTRAP_GRACE_SECS + 1);
+
+        // Deregister t1: it leaves the live count but stays unburned.
+        escrow::deregister_trader(t1, nft1);
+        assert!(pool_config::get_live_nft_count() == 4, 3200);
+        assert!(nft::get_unburned_count() == 5, 3201);
+
+        let previewed = exits::preview_burn_refund(nft1);
+        let before = coin::balance<SupraCoin>(t1_addr);
+        exits::burn_trustee_nft(t1, nft1, ben_addr);
+        let actual = coin::balance<SupraCoin>(t1_addr) - before;
+        assert!(actual == previewed, 3202);
+    }
+
+    // ================================================================
+    // H3-4 (R1): preview_burn surfaces the FIRST FAILING gate in the burn
+    // path's order (0=burnable, 1=burned, 2=lockout, 3=blocked-grace,
+    // 4=not-quiet, 5=pending-mint, 6=dvrf-trigger, 7=locks)
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1, beneficiary = @0xB1)]
+    fun test_h3_preview_burn_first_failing_gate(
+        framework: &signer, deployer: &signer, trustee: &signer, beneficiary: &signer,
+    ) acquires TestMintCap {
+        setup_test(framework, deployer);
+        let trustee_addr = signer::address_of(trustee);
+        let nft_id = mint_and_register(trustee, 0xAA, signer::address_of(beneficiary));
+
+        // Inside the bootstrap window: gate 2, refund surfaced as 0.
+        let (gate, refund) = exits::preview_burn(nft_id);
+        assert!(gate == 2 && refund == 0, 3300);
+
+        advance_time(framework, BOOTSTRAP_GRACE_SECS + 1);
+
+        // Blocked with enforcement pending: gate 3.
+        pool_config::block_nft_for_test(nft_id, @0xFACE, 1_000_000);
+        let (gate, _) = exits::preview_burn(nft_id);
+        assert!(gate == 3, 3301);
+        pool_config::remove_block_record_for_test(nft_id);
+
+        // Settled recently: gate 4.
+        let k = pool_config::get_report_window_batches();
+        pool_config::set_settlement_stamp_for_test(nft_id, 100);
+        pool_config::set_batch_id_for_test(100 + k);
+        let (gate, _) = exits::preview_burn(nft_id);
+        assert!(gate == 4, 3302);
+        pool_config::set_batch_id_for_test(100 + k + 1);
+
+        // Pending mint: gate 5.
+        tokens::set_pending_mint_for_test(
+            trustee, 100_000, 100_000, 100_000, 100_000_000_000,
+            timestamp::now_seconds() + 691_200,
+        );
+        let (gate, _) = exits::preview_burn(nft_id);
+        assert!(gate == 5, 3303);
+        tokens::clear_pending_mint_for_test(trustee_addr);
+
+        // All gates clear: burnable, refund == preview_burn_refund.
+        let (gate, refund) = exits::preview_burn(nft_id);
+        assert!(gate == 0, 3304);
+        assert!(refund == exits::preview_burn_refund(nft_id), 3305);
+        assert!(refund > 0, 3306);
+
+        // Burned: gate 1.
+        exits::burn_trustee_nft(trustee, nft_id, signer::address_of(beneficiary));
+        let (gate, refund) = exits::preview_burn(nft_id);
+        assert!(gate == 1 && refund == 0, 3307);
+    }
+
+    // ================================================================
+    // H3-5: the cohort window re-arms ONLY at genuine full wind-down
+    // (unburned 0 -> 1), and a mid-cohort mint does not reset it
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, t1 = @0xA1, t2 = @0xA2, beneficiary = @0xB1)]
+    fun test_h3_cohort_rearms_at_full_winddown(
+        framework: &signer, deployer: &signer, t1: &signer, t2: &signer, beneficiary: &signer,
+    ) acquires TestMintCap {
+        setup_test(framework, deployer);
+        let ben_addr = signer::address_of(beneficiary);
+
+        let nft1 = mint_and_register(t1, 0x01, ben_addr);
+        let first_cohort = nft::get_cohort_started_at();
+        advance_time(framework, BOOTSTRAP_GRACE_SECS + 1);
+
+        // Mid-cohort mint (unburned 1 -> 2): cohort does NOT reset, so the
+        // window stays expired and burns stay open.
+        let _nft2 = mint_and_register(t2, 0x02, ben_addr);
+        assert!(nft::get_cohort_started_at() == first_cohort, 3400);
+        assert!(!exits::is_bootstrap_locked(), 3401);
+
+        // Wind down fully: burn both (unburned -> 0).
+        exits::burn_trustee_nft(t1, nft1, ben_addr);
+        exits::burn_trustee_nft(t2, _nft2, ben_addr);
+        assert!(nft::get_unburned_count() == 0, 3402);
+
+        // Next mint re-arms the window (unburned 0 -> 1).
+        advance_time(framework, 1000);
+        let t3 = account::create_signer_for_test(@0xA7);
+        let rearm_time = timestamp::now_seconds();
+        let _ = mint_only(&t3, 0x07, ben_addr);
+        assert!(nft::get_cohort_started_at() == rearm_time, 3403);
+        assert!(exits::is_bootstrap_locked(), 3404);
     }
 }

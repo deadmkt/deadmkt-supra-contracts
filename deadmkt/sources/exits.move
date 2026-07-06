@@ -9,16 +9,21 @@
 /// Dep direction: exits -> nft, escrow, tokens, pool_config, ops_treasury.
 /// Nothing imports exits (it is the protocol's top-level orchestrator).
 ///
-/// Refund formula (rev4):
-///   if N_active < 5 AND now < cohort_started_at + 86_400:
-///     abort E_BOOTSTRAP_LOCKOUT
-///   if N_active_before_burn == 1:
+/// Refund formula (rev5 + H3):
+///   N = UNBURNED count (nft::get_unburned_count = total_minted - burned) --
+///   H3 replaced every exit-side use of the live (heartbeat) count: a reaped
+///   or deregistered member still counts toward N until their terminal burn,
+///   so a mass reap can no longer hand the first burner the whole treasury.
+///
+///   if now < cohort_started_at + 86_400:
+///     abort E_BOOTSTRAP_LOCKOUT              // H3: purely temporal, no N-term
+///   if N_unburned_before_burn == 1:
 ///     refund = treasury_balance              // last-NFT carve-out (uncapped)
 ///   else:
 ///     max_refund = mint_fee * max_refund_bps / 10_000      // rev5: AOE5 cap
 ///     decay      = tenure_secs * decay_per_period / decay_period_secs
 ///     nominal    = max(0, max_refund - decay)
-///     pro_rata   = treasury_balance / N_active_before_burn
+///     pro_rata   = treasury_balance / N_unburned_before_burn
 ///     refund     = min(nominal, pro_rata)
 ///
 /// rev5 (2026-NN-NN): refund cap. nominal starts at max_refund (default
@@ -54,10 +59,13 @@
 /// forced to the trustee address. Gated on the same is_abandoned predicate
 /// as the fallback burn: one threshold for ALL third-party intervention.
 ///
-/// Bootstrap lockout: every cohort gets a 24-hour window to reach N >= 5
-/// before any burns are allowed (cohort_started_at resets on N: 0 -> 1
-/// transition in nft::mint_trustee_nft). Protects donor-bootstrap from
-/// arbitrage via the last-NFT carve-out.
+/// Bootstrap lockout (H3: PURELY TEMPORAL): no burns within 24 hours of
+/// cohort start, unconditionally -- cohort_started_at re-arms only on an
+/// unburned 0 -> 1 mint (genuine full wind-down). The old "N >= 5 clears
+/// early" escape was sybil-purchasable under the unburned counter (five bare
+/// mints bought early burns) and was DELETED; genesis-cohort flips wait the
+/// full 24h (accepted cost). Protects donor-bootstrap from arbitrage via the
+/// last-NFT carve-out.
 module deadmkt::exits {
 
     use std::signer;
@@ -98,17 +106,29 @@ module deadmkt::exits {
     // Constants
     // ================================================================
 
-    /// Bootstrap lockout: minimum N to allow burns during the grace window.
-    const BOOTSTRAP_N_THRESHOLD: u64 = 5;
     const BPS_DENOMINATOR: u64 = 10_000;       // basis-points denominator (100% = 10_000 bps)
 
-    /// Bootstrap lockout: grace window in seconds (24 hours).
+    /// Bootstrap lockout: grace window in seconds (24 hours). H3: time-only,
+    /// no N-term anywhere in the gate (the count escape was deleted as
+    /// sybil-purchasable). Floor: > 0 -- H7 spec pin (no update path).
     const BOOTSTRAP_GRACE_SECS: u64 = 86_400;
 
     // H4: InactiveResolved.cleared_kind values.
     const CLEARED_PENDING_MINT: u8 = 1;
     const CLEARED_DVRF_TRIGGER: u8 = 2;
     const CLEARED_EXPIRED_LOCKS: u8 = 3;
+
+    // R1 (H3): preview_burn first-failing-gate codes, in EXACTLY the order
+    // burn_trustee_nft checks them. 0 = burnable now. The node's burn
+    // preflight + MR2 status `burnable`+reason consume this.
+    const GATE_BURNABLE: u64 = 0;
+    const GATE_ALREADY_BURNED: u64 = 1;
+    const GATE_BOOTSTRAP_LOCKOUT: u64 = 2;
+    const GATE_BLOCKED_GRACE: u64 = 3;
+    const GATE_NOT_QUIET: u64 = 4;
+    const GATE_PENDING_MINT: u64 = 5;
+    const GATE_DVRF_TRIGGER: u64 = 6;
+    const GATE_LOCKS: u64 = 7;
 
     // ================================================================
     // Events
@@ -166,11 +186,11 @@ module deadmkt::exits {
         );
 
         // ---- 2. Bootstrap lockout (before any other gating) ----
-
-        let n_now = pool_config::get_live_nft_count();
+        //
+        // H3: purely temporal -- no burns within GRACE of cohort start,
+        // regardless of N (the count escape was sybil-purchasable).
         let cohort_started_at = nft::get_cohort_started_at();
-        if (n_now < BOOTSTRAP_N_THRESHOLD &&
-            now < cohort_started_at + BOOTSTRAP_GRACE_SECS) {
+        if (now < cohort_started_at + BOOTSTRAP_GRACE_SECS) {
             abort error::permission_denied(E_BOOTSTRAP_LOCKOUT)
         };
 
@@ -249,13 +269,13 @@ module deadmkt::exits {
         escrow::deregister_for_exit(nft_id);
 
         // ---- 8. Compute refund ----
-        // Snapshot AFTER deregister so N reflects the -1.
 
         let treasury_addr = ops_treasury::get_ops_treasury_address();
         let treasury_before = coin::balance<SupraCoin>(treasury_addr);
-        // n_before = N as it was BEFORE deregister_for_exit (i.e., counting this NFT).
-        let live_after = pool_config::get_live_nft_count();
-        let n_before = live_after + 1;
+        // H3: N = UNBURNED count. This NFT is destroyed at step 10, so the
+        // count still includes it here -- no post-decrement +1 juggling, and
+        // preview_burn_refund reads the IDENTICAL value (I9 reconciliation).
+        let n_before = nft::get_unburned_count();
 
         let is_last_nft = n_before == 1;
         let mint_fee = ops_treasury::get_mint_fee();
@@ -427,26 +447,27 @@ module deadmkt::exits {
     // View: preview_burn_refund
     // ================================================================
 
-    // Live computation of what `execute_burn_pair` would pay if it ran now.
-    // Reflects bootstrap lockout (returns 0 if locked out), the carve-out
-    // (returns treasury_balance if N==1), and the time-decay + pro-rata
-    // combo for the normal case.
+    // Live computation of what burn_trustee_nft would pay if it ran now.
+    // H3 (I9 reconciliation): reads the SAME N source as execute -- the
+    // unburned count, which includes this NFT until its destruction -- so
+    // preview == execute for reaped and deregistered NFTs too (the old
+    // live-count version was off by one whenever the NFT wasn't in the
+    // heartbeat registry). Returns 0 while the bootstrap lockout holds.
     //
     // Does NOT mutate state. Safe to call as a view.
     #[view]
     public fun preview_burn_refund(nft_id: u64): u64 {
         // Bootstrap lockout makes "what would I get" undefined; surface 0.
-        let n_now = pool_config::get_live_nft_count();
         let cohort_started_at = nft::get_cohort_started_at();
         let now = timestamp::now_seconds();
-        if (n_now < BOOTSTRAP_N_THRESHOLD &&
-            now < cohort_started_at + BOOTSTRAP_GRACE_SECS) {
+        if (now < cohort_started_at + BOOTSTRAP_GRACE_SECS) {
             return 0
         };
 
         let treasury_addr = ops_treasury::get_ops_treasury_address();
         let treasury = coin::balance<SupraCoin>(treasury_addr);
-        let n_before = n_now;  // before this hypothetical burn
+        // Same value execute's step 8 reads (this NFT still counts).
+        let n_before = nft::get_unburned_count();
 
         if (n_before == 0) {
             return 0
@@ -470,23 +491,59 @@ module deadmkt::exits {
         if (nominal < pro_rata) { nominal } else { pro_rata }
     }
 
+    // R1 (H3): preview TOTALITY -- the first burn gate that would fail,
+    // checked in EXACTLY burn_trustee_nft's order (GATE_* consts), plus the
+    // refund execute would pay. gate == GATE_BURNABLE (0) means a
+    // trustee-path burn passes right now. Fallback-path eligibility
+    // (is_abandoned) is caller-dependent and deliberately NOT part of this
+    // view -- pair it with is_abandoned(nft_id) for the janitor preflight.
+    // NOTE (H5 forward-pointer): the GATE_LOCKS arm mirrors the current
+    // gate, which counts expired-but-unclaimed entries; H5's conversion
+    // drains those at burn, at which point this arm narrows to unexpired.
+    #[view]
+    public fun preview_burn(nft_id: u64): (u64, u64) {
+        if (nft::is_burned(nft_id)) {
+            return (GATE_ALREADY_BURNED, 0)
+        };
+        let now = timestamp::now_seconds();
+        if (now < nft::get_cohort_started_at() + BOOTSTRAP_GRACE_SECS) {
+            return (GATE_BOOTSTRAP_LOCKOUT, 0)
+        };
+        if (pool_config::is_blocked(nft_id) &&
+            !pool_config::is_enforcement_active(nft_id)) {
+            return (GATE_BLOCKED_GRACE, 0)
+        };
+        if (!pool_config::is_quiet(nft_id)) {
+            return (GATE_NOT_QUIET, 0)
+        };
+        let trustee_addr = nft::get_trustee_address(nft_id);
+        if (tokens::has_pending_mint(trustee_addr)) {
+            return (GATE_PENDING_MINT, 0)
+        };
+        if (tokens::is_dvrf_trigger(trustee_addr)) {
+            return (GATE_DVRF_TRIGGER, 0)
+        };
+        if (tokens::has_active_locks(trustee_addr)) {
+            return (GATE_LOCKS, 0)
+        };
+        (GATE_BURNABLE, preview_burn_refund(nft_id))
+    }
+
     // ================================================================
     // View helpers
     // ================================================================
 
-    #[view]
-    public fun get_bootstrap_n_threshold(): u64 { BOOTSTRAP_N_THRESHOLD }
+    // get_bootstrap_n_threshold removed (H3): the lockout has no N-term.
 
     #[view]
     public fun get_bootstrap_grace_secs(): u64 { BOOTSTRAP_GRACE_SECS }
 
     // True if the bootstrap lockout would block a burn right now.
+    // H3: purely temporal.
     #[view]
     public fun is_bootstrap_locked(): bool {
-        let n_now = pool_config::get_live_nft_count();
         let cohort_started_at = nft::get_cohort_started_at();
         let now = timestamp::now_seconds();
-        n_now < BOOTSTRAP_N_THRESHOLD &&
-            now < cohort_started_at + BOOTSTRAP_GRACE_SECS
+        now < cohort_started_at + BOOTSTRAP_GRACE_SECS
     }
 }
