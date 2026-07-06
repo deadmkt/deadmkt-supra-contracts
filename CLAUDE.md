@@ -25,15 +25,16 @@ supra move tool test --package-dir deadmkt
   - `settlement.move` -- settle_match entry function, market pairs
   - `pool_config.move` -- batch params, epoch, pool management
   - `tokens.move` -- Trippples token mint/burn/lock, VRF integration
-  - `exits.move` -- burn-exit orchestrator (single-call `burn_trustee_nft`)
+  - `exits.move` -- burn-exit orchestrator (single-call `burn_trustee_nft`, `resolve_inactive`, `keyburn_status`)
   - `ops_treasury.move` -- self-funding SUPRA treasury (mint fees, burn refunds, dVRF top-ups)
+  - `exit_math.move` -- table-free refund arithmetic (H7: mechanically PROVED; prove via `--filter exit_math`, toolchain recipe in planning DRIFT_NOTES 2026-07-06)
 
 Each module has a matching `.spec.move` (formal specs) and `_tests.move` file.
 
 ## Contract
 
-Deploy target (DMKT14, `Move.toml` `deadmkt`): `0x79b2ad6fea72a9aed2ea4bb7ded31c2741d52d7777b92fbc83dd80a7862094a9` (CLI profile `dmkt14`)
-Live on testnet: DMKT12 `0x9b8fd778b08131297d22b577c1f4e2f6ed85d04479cd73e0eb14bbf41fc6731c` (stays live until DMKT14 publishes)
+**DMKT14 PUBLISHED 2026-07-06**: `0x79b2ad6fea72a9aed2ea4bb7ded31c2741d52d7777b92fbc83dd80a7862094a9` (CLI profile `dmkt14`; tx `0xd03fe255...7dd308`, gas 45178, is_upgrade=false, 8 modules)
+Still serving node+indexer: DMKT12 `0x9b8fd778b08131297d22b577c1f4e2f6ed85d04479cd73e0eb14bbf41fc6731c` (until post-deploy config + coordinated cutover — `planning/current/DMKT14_POST_DEPLOY.md`)
 Chain: Supra Testnet (chain_id: 6)
 VRF: `0x186ba2ba88f4a14ca51f6ce42702c7ebdf6bfcf738d897cc98b986ded6f1219e`
 
