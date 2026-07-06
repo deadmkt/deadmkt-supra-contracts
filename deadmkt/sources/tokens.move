@@ -36,7 +36,7 @@ module deadmkt::tokens {
     use deadmkt::nft;
 
     // ================================================================
-    // Friends -- enables exits::execute_burn_pair to sweep escrow on burn
+    // Friends -- enables exits::burn_trustee_nft to sweep escrow on burn
     // ================================================================
 
     friend deadmkt::exits;
@@ -767,13 +767,6 @@ module deadmkt::tokens {
                 gs.pending_trigger_t = t_amount;
                 gs.pending_since = block::get_current_block_height();
 
-                event::emit(DvrfTriggered {
-                    trigger_address: caller_addr,
-                    supra_committed: supra_cost,
-                    m_amount, k_amount, t_amount,
-                    timestamp: now,
-                });
-
                 // dVRF V3: if enabled, request random number via permit.
                 // If not enabled, state stays DVRF_PENDING for admin_trigger_roll.
                 let mint_config = borrow_global<MintConfig>(@deadmkt);
@@ -791,6 +784,16 @@ module deadmkt::tokens {
                 };
                 // If !dvrf_enabled, admin resolves with admin_trigger_roll.
                 // State stays DVRF_PENDING until resolved.
+
+                // F8-FIX: emitted AFTER the permit assert + external dVRF
+                // call -- aborts roll back events, so emitting before a
+                // fallible call is dead observability on the failure path.
+                event::emit(DvrfTriggered {
+                    trigger_address: caller_addr,
+                    supra_committed: supra_cost,
+                    m_amount, k_amount, t_amount,
+                    timestamp: now,
+                });
             } else if (gs.state == STATE_OPEN) {
                 let hold_duration = gs.current_hold_duration;
                 let claimable_at = now + hold_duration;
@@ -2092,8 +2095,8 @@ module deadmkt::tokens {
 
     // Test helper: poke a PendingMint into NftMintState at the trustee's
     // address without staging Treasury / PendingMintEscrow / dVRF state.
-    // Used by exits_tests to exercise the rev6 pending-mint guard on
-    // execute_burn_pair.
+    // Used by exits_tests to exercise the pending-state gate on
+    // burn_trustee_nft and the H4 resolve path.
     #[test_only]
     public fun set_pending_mint_for_test(
         trustee: &signer,

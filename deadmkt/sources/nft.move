@@ -58,7 +58,7 @@ module deadmkt::nft {
     const E_NO_PENDING_TRANSFER: u64 = 12;
     const E_NOT_PROPOSED_ADMIN: u64 = 13;
     const E_PENDING_TRANSFER_EXISTS: u64 = 14;
-    const E_BURN_COOLDOWN: u64 = 15;            // R51: burn_cooldown_seconds not elapsed since deregistration
+    // 15 RETIRED (was E_BURN_COOLDOWN -- R51 deleted by H2; value reserved).
     const E_INVALID_SPONSOR: u64 = 17;          // sponsor == @0x0 not allowed
     const E_ADMIN_BURNED: u64 = 18;             // H1: admin is the keyburn sentinel
 
@@ -66,7 +66,11 @@ module deadmkt::nft {
     // Constants
     // ================================================================
 
-    /// Default burn cooldown: 1 hour (R51 -- protects commit-violation reporting window)
+    /// VESTIGIAL (H2, 2026-07-06): R51's burn cooldown was replaced by the
+    /// quiet-period gate in exits.move; nothing on-chain reads this value
+    /// anymore. The field + get_nft_config() view shape are retained ONLY
+    /// for node compatibility (the setup crate parses burn_cooldown_seconds)
+    /// -- drop both at the next coordinated node ABI change.
     const DEFAULT_BURN_COOLDOWN_SECONDS: u64 = 3600;
 
     /// H1: keyburn sentinel (mirrors ops_treasury). The nft admin is burned
@@ -112,7 +116,7 @@ module deadmkt::nft {
 
     /// Admin-configurable parameters.
     struct NftConfig has key {
-        burn_cooldown_seconds: u64,     // R51: min seconds after deregister before burn allowed
+        burn_cooldown_seconds: u64,     // VESTIGIAL post-H2 (see DEFAULT_BURN_COOLDOWN_SECONDS)
         admin: address,
     }
 
@@ -428,8 +432,9 @@ module deadmkt::nft {
     // ================================================================
 
     /// Destroy the trustee NFT and mark it burned.
-    /// Pre-condition: caller already ran tokens::burn_to_supra_for_exit +
-    /// escrow::deregister_for_exit, so escrow + token state are clean.
+    /// Pre-condition: caller already ran tokens::convert_full_remainder_for_exit
+    /// + escrow::deregister_for_exit + destroy_escrow_for_exit, so escrow +
+    /// token state are clean.
     /// R58 fund-safety is absorbed by call ordering -- no separate check here.
     public(friend) fun destroy_trustee_nft(nft_id: u64) acquires NFTRegistry, TrusteeNFT {
         let registry = borrow_global_mut<NFTRegistry>(@deadmkt);
@@ -457,9 +462,12 @@ module deadmkt::nft {
     // Friend functions -- called by escrow
     // ================================================================
 
-    /// R51: Called by escrow::deregister_trader().
-    /// Records the deregistration timestamp (burn cooldown). R58 fund-safety is
-    /// absorbed by call ordering in exits::execute_burn_pair, not a flag here.
+    /// Called by escrow's deregister paths. Records the deregistration
+    /// timestamp. (H2 note: the R51 burn-cooldown that used to consume this
+    /// timestamp was deleted -- the quiet-period gate replaced it; the
+    /// timestamp remains for the was_deregistered/get_dereg_time views.)
+    /// R58 fund-safety is absorbed by call ordering in
+    /// exits::burn_trustee_nft, not a flag here.
     public(friend) fun record_deregistration(nft_id: u64) acquires NFTRegistry {
         let registry = borrow_global_mut<NFTRegistry>(@deadmkt);
         let now = timestamp::now_seconds();

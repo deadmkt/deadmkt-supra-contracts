@@ -131,12 +131,11 @@ module deadmkt::ops_treasury {
         treasury_after: u64,
     }
 
-    #[event]
-    struct DonationRejected has drop, store {
-        donor: address,
-        amount_attempted: u64,
-        treasury_balance: u64,
-    }
+    // DonationRejected removed (F8-FIX 2026-07-06): it was only ever emitted
+    // immediately before an abort, and aborts roll back events -- it never
+    // once appeared on-chain. Consumers (indexer /api/treasury-health
+    // recent_donations_rejected) always saw an empty list and can drop the
+    // subscription.
 
     #[event]
     struct DvrfFunded has drop, store {
@@ -271,7 +270,7 @@ module deadmkt::ops_treasury {
         check_low_balance_internal();
     }
 
-    /// Send `refund` SUPRA from ops_treasury to `sponsor_addr` (called by exits::execute_burn_pair).
+    /// Send `refund` SUPRA from ops_treasury to `sponsor_addr` (called by exits::burn_trustee_nft).
     public(friend) fun process_burn_refund(sponsor_addr: address, refund: u64) acquires OpsTreasury, OpsTreasuryConfig {
         let treasury = borrow_global<OpsTreasury>(@deadmkt);
 
@@ -299,14 +298,14 @@ module deadmkt::ops_treasury {
         let current_balance = coin::balance<SupraCoin>(treasury.resource_address);
         let sender_addr = signer::address_of(sender);
 
-        if (current_balance >= config.donation_cap) {
-            event::emit(DonationRejected {
-                donor: sender_addr,
-                amount_attempted: amount,
-                treasury_balance: current_balance,
-            });
-            abort error::invalid_state(E_DONATION_CAP_REACHED)
-        };
+        // F8-FIX (2026-07-06): the old code emitted DonationRejected here and
+        // THEN aborted -- but an abort rolls back events, so the emit was
+        // dead observability. The abort code alone is the reject signal;
+        // off-chain consumers see the failed tx with E_DONATION_CAP_REACHED.
+        assert!(
+            current_balance < config.donation_cap,
+            error::invalid_state(E_DONATION_CAP_REACHED)
+        );
 
         coin::transfer<SupraCoin>(sender, treasury.resource_address, amount);
 

@@ -26,7 +26,7 @@
 ///     pro_rata   = treasury_balance / N_unburned_before_burn
 ///     refund     = min(nominal, pro_rata)
 ///
-/// rev5 (2026-NN-NN): refund cap. nominal starts at max_refund (default
+/// rev5 (2026-05-31, AOE5): refund cap. nominal starts at max_refund (default
 /// 95% of mint_fee = 950 SUPRA at default mint_fee) instead of mint_fee,
 /// then decays. A day-0 mint-and-burn costs (1 - max_refund_bps/10_000)
 /// of mint_fee (= 50 SUPRA at defaults). Flips are unprofitable at any

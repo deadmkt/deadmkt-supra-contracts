@@ -81,7 +81,10 @@ module deadmkt::escrow {
     const E_INSUFFICIENT_ESCROW: u64 = 22;      // heartbeat requires at least 1 token in escrow
     const E_INSUFFICIENT_TRIPLE_BALANCE: u64 = 23; // sweep: not enough of every token
     const E_NOT_PROTOCOL_TOKEN: u64 = 24;          // ESC-1: deposit token is not EMM/KAY/TEE
-    const E_ALREADY_ACTIVE: u64 = 24;           // reactivate: node is not inactive
+    // F8-FIX (2026-07-06): E_ALREADY_ACTIVE renumbered 24 -> 26 (it collided
+    // with E_NOT_PROTOCOL_TOKEN, making the two aborts indistinguishable to
+    // consumers decoding the code).
+    const E_ALREADY_ACTIVE: u64 = 26;           // reactivate: node is not inactive
     const E_HOLDING_EXPIRED: u64 = 25;          // reactivate: wind-down holding period ended -- must withdraw
 
     // ================================================================
@@ -489,8 +492,9 @@ module deadmkt::escrow {
 
     // Minimum EMM/KAY/TEE balance across all known tokens in `escrow` -- i.e.
     // the largest equal triple that can be burned. Returns 0 when no tokens
-    // are known. Shared by compute_min_triple_for_exit + the two authorize_*
-    // exit paths, which all enforce the equal-triple invariant identically.
+    // are known. Shared by the two authorize_* exit paths, which enforce the
+    // equal-triple invariant identically (the terminal burn no longer uses
+    // it -- H5 converts the full remainder).
     fun min_triple(escrow: &Escrow): u64 {
         let len = vector::length(&escrow.known_tokens);
         if (len == 0) {
@@ -543,11 +547,11 @@ module deadmkt::escrow {
         table::destroy_empty(balances);
     }
 
-    /// Caller-less variant of deregister_trader used by exits::execute_burn_pair.
+    /// Caller-less variant of deregister_trader used by exits::burn_trustee_nft.
     /// The orchestrator has already authorised this call (trustee path or
-    /// is_active==false fallback) and has already drained escrow + token state
-    /// via tokens::burn_to_supra_for_exit. This fn cleans up the escrow's
-    /// WithdrawalConfig + heartbeat + R51 dereg flag.
+    /// is_abandoned fallback) and has already drained escrow + token state
+    /// via tokens::convert_full_remainder_for_exit. This fn cleans up the
+    /// escrow's WithdrawalConfig + heartbeat + dereg timestamp.
     ///
     /// Single decrement site: pool_config::live_nft_count drops here, via
     /// remove_heartbeat. exits.move does NOT call decrement_live_nft_count
@@ -1206,8 +1210,8 @@ module deadmkt::escrow {
     }
 
     // R58: Check if Escrow resource exists at an address.
-    // Used by nft::burn_pair() to prevent burning while funds are escrowed.
-    // Simple exists check -- no friend access needed.
+    // (The pre-DMKT14 nft::burn_pair consumer is gone; kept as a public
+    // view -- and H5 gives it new meaning: false after a terminal burn.)
     #[view]
     public fun has_escrow(addr: address): bool {
         exists<Escrow>(addr)

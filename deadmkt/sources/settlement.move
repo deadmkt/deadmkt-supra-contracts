@@ -745,7 +745,15 @@ module deadmkt::settlement {
 
     // ================================================================
     // Entry: Pause / Unpause
-    // Called by pool_config::pause_all/unpause_all atomically.
+    //
+    // F8-FIX (2026-07-06): the old comment here claimed pool_config's
+    // pause_all pauses settlement atomically. IT DOES NOT -- this pause
+    // state and pool_config::PauseState are two INDEPENDENT flags with no
+    // coupling in either direction; each must be set/cleared by its own
+    // admin call. KEYBURN HAZARD if misread: burning the admin keys (H1)
+    // while this flag is true would freeze trading FOREVER (unpause is
+    // admin-gated and the admin is a sentinel). The AOE6 checklist
+    // therefore verifies BOTH pause states are false before any burn.
     // ================================================================
 
     /// Pause settlement. Settlements for batches > pause_after_batch are rejected.

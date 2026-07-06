@@ -1411,7 +1411,7 @@ module deadmkt::escrow_tests {
 
     // T-T32: reactivate while still active -- rejected
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE)]
-    #[expected_failure(abort_code = 0x30018, location = deadmkt::escrow)] // E_ALREADY_ACTIVE (24) invalid_state
+    #[expected_failure(abort_code = 0x3001A, location = deadmkt::escrow)] // E_ALREADY_ACTIVE (26) invalid_state
     fun test_t32_reactivate_already_active(
         framework: &signer, deployer: &signer,
         trustee: &signer, beneficiary_acct: &signer,
