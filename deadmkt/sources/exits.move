@@ -360,21 +360,25 @@ module deadmkt::exits {
     // H4: is_abandoned -- ONE threshold for ALL third-party intervention
     // ================================================================
 
-    /// Phase-complete abandonment predicate. Gates BOTH the fallback burn
-    /// (burn_trustee_nft with caller != trustee) and resolve_inactive, so no
-    /// griefing window exists inside any recovery grace:
-    ///   - Registered phase: past the inactivity/wind-down deadline PLUS
-    ///     REACTIVATE_GRACE_SECS (strict complement of escrow::reactivate's
-    ///     acceptance window -- see escrow::is_past_recovery).
-    ///   - Pre-registration phase (minted, never registered -- no
-    ///     WithdrawalConfig exists): now > created_at + UNREGISTERED_GRACE.
-    ///     created_at is the one timestamp every trustee has from second
-    ///     zero. Fresh unregistered mints are NOT judgeable inside the
-    ///     grace (closes the F8 hostile-burn front-run / join-griefing).
-    ///     A deregistered-not-burned ghost also lands here: its created_at
-    ///     is long past, so it is judgeable immediately -- same as under
-    ///     the pre-H2 is_active fallback gate.
-    ///   - Burned: never abandoned (nothing left to judge).
+    // W01004: `//` not `///` -- this Supra compiler cannot match a doc
+    // comment placed above a #[view] attribute (same quirk as the
+    // 2026-06-14 publish-build pass).
+    //
+    // Phase-complete abandonment predicate. Gates BOTH the fallback burn
+    // (burn_trustee_nft with caller != trustee) and resolve_inactive, so no
+    // griefing window exists inside any recovery grace:
+    //   - Registered phase: past the inactivity/wind-down deadline PLUS
+    //     REACTIVATE_GRACE_SECS (strict complement of escrow::reactivate's
+    //     acceptance window -- see escrow::is_past_recovery).
+    //   - Pre-registration phase (minted, never registered -- no
+    //     WithdrawalConfig exists): now > created_at + UNREGISTERED_GRACE.
+    //     created_at is the one timestamp every trustee has from second
+    //     zero. Fresh unregistered mints are NOT judgeable inside the
+    //     grace (closes the F8 hostile-burn front-run / join-griefing).
+    //     A deregistered-not-burned ghost also lands here: its created_at
+    //     is long past, so it is judgeable immediately -- same as under
+    //     the pre-H2 is_active fallback gate.
+    //   - Burned: never abandoned (nothing left to judge).
     #[view]
     public fun is_abandoned(nft_id: u64): bool {
         if (nft::is_burned(nft_id)) {
