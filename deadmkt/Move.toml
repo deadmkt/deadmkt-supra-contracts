@@ -1,6 +1,6 @@
 [package]
 name = "DeadMKT"
-version = "0.1.13"
+version = "0.1.14"
 authors = ["DeadMKT"]
 
 # Combined single package. 7 modules: pool_config, nft, escrow, settlement,
