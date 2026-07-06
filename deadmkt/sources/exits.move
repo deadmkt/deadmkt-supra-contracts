@@ -83,6 +83,7 @@ module deadmkt::exits {
     use deadmkt::pool_config;
     use deadmkt::ops_treasury;
     use deadmkt::settlement;
+    use deadmkt::exit_math;
 
     // ================================================================
     // Error codes
@@ -108,7 +109,7 @@ module deadmkt::exits {
     // Constants
     // ================================================================
 
-    const BPS_DENOMINATOR: u64 = 10_000;       // basis-points denominator (100% = 10_000 bps)
+    // BPS_DENOMINATOR moved to exit_math (H7) with the refund arithmetic.
 
     /// Bootstrap lockout: grace window in seconds (24 hours). H3: time-only,
     /// no N-term anywhere in the gate (the count escape was deleted as
@@ -305,21 +306,18 @@ module deadmkt::exits {
 
         let mint_ts = nft::get_mint_timestamp(nft_id);
         let tenure_secs = if (now > mint_ts) { now - mint_ts } else { 0 };
-        // Decay + cap math in u128 (F6 exit-path sweep; H7 lemma f). The
-        // result is <= max_refund <= mint_fee, so the u64 cast is safe.
-        let total_decay_128 = ((tenure_secs as u128) * (decay_per_period as u128))
-            / (decay_period_secs as u128);
-        // rev5: cap starts at max_refund (= mint_fee * bps / 10_000), not mint_fee.
-        let max_refund_128 = ((mint_fee as u128) * (max_refund_bps as u128))
-            / (BPS_DENOMINATOR as u128);
-        let nominal = if (total_decay_128 >= max_refund_128) { 0 }
-            else { ((max_refund_128 - total_decay_128) as u64) };
+        // H7: the refund arithmetic lives in the table-free exit_math module
+        // where the prover certifies it for ALL inputs -- never aborts given
+        // decay_period_secs > 0 (H6 floors it), rev5 cap holds, and the
+        // pro-rata clamp result <= treasury/n (lemma (a)'s premise).
+        // preview_burn_refund calls the SAME functions (I9 by construction).
+        let nominal = exit_math::nominal_refund(
+            mint_fee, max_refund_bps, tenure_secs, decay_per_period, decay_period_secs);
 
         let refund = if (is_last_nft) {
             treasury_before     // last-NFT carve-out uncapped, drains residual
         } else {
-            let pro_rata = treasury_before / n_before;
-            if (nominal < pro_rata) { nominal } else { pro_rata }
+            exit_math::capped_refund(nominal, treasury_before, n_before)
         };
 
         // ---- 9. Pay the refund ----
@@ -512,16 +510,11 @@ module deadmkt::exits {
 
         let mint_ts = nft::get_mint_timestamp(nft_id);
         let tenure_secs = if (now > mint_ts) { now - mint_ts } else { 0 };
-        // Same u128 math as execute (F6 sweep; H7 lemma f).
-        let total_decay_128 = ((tenure_secs as u128) * (decay_per_period as u128))
-            / (decay_period_secs as u128);
-        let max_refund_128 = ((mint_fee as u128) * (max_refund_bps as u128))
-            / (BPS_DENOMINATOR as u128);
-        let nominal = if (total_decay_128 >= max_refund_128) { 0 }
-            else { ((max_refund_128 - total_decay_128) as u64) };
-
-        let pro_rata = treasury / n_before;
-        if (nominal < pro_rata) { nominal } else { pro_rata }
+        // Identical helpers to execute's step 8 (I9 by construction; proven
+        // in exit_math).
+        let nominal = exit_math::nominal_refund(
+            mint_fee, max_refund_bps, tenure_secs, decay_per_period, decay_period_secs);
+        exit_math::capped_refund(nominal, treasury, n_before)
     }
 
     // R1 (H3): preview TOTALITY -- the first burn gate that would fail,
