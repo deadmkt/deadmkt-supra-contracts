@@ -359,4 +359,45 @@ module deadmkt::nft_tests {
         nft::mint_trustee_nft(trustee2, dummy_pubkey(0xBB), t2_addr);
         assert!(nft::get_total_minted() == 2, 1201);
     }
+
+    // ================================================================
+    // H1: symmetric keyburn + in-contract resurrection guards
+    // ================================================================
+
+    // Propose transfer -> burn_admin aborts (a pre-burn pending transfer
+    // would otherwise overwrite the sentinel at confirm time).
+    #[test(framework = @0x1, deployer = @deadmkt)]
+    #[expected_failure(abort_code = 0x8000E, location = deadmkt::nft)] // E_PENDING_TRANSFER_EXISTS=14, already_exists
+    fun test_h1_nft_burn_with_pending_transfer_aborts(
+        framework: &signer, deployer: &signer,
+    ) {
+        setup_test(framework, deployer);
+        nft::propose_nft_admin_transfer(deployer, @0xC2);
+        nft::burn_admin(deployer);
+    }
+
+    // Burn -> confirm aborts E_ADMIN_BURNED (resurrection guard, far end).
+    #[test(framework = @0x1, deployer = @deadmkt, new_admin = @0xC2)]
+    #[expected_failure(abort_code = 0x50012, location = deadmkt::nft)] // E_ADMIN_BURNED=18, permission_denied
+    fun test_h1_nft_confirm_after_burn_aborts(
+        framework: &signer, deployer: &signer, new_admin: &signer,
+    ) {
+        setup_test(framework, deployer);
+        nft::burn_admin(deployer);
+        assert!(nft::is_admin_burned(), 1300);
+        nft::confirm_nft_admin_transfer(new_admin);
+    }
+
+    // Post-burn, every admin entry aborts E_ADMIN_BURNED (not E_NOT_ADMIN).
+    #[test(framework = @0x1, deployer = @deadmkt)]
+    #[expected_failure(abort_code = 0x50012, location = deadmkt::nft)]
+    fun test_h1_nft_admin_entry_after_burn_aborts(
+        framework: &signer, deployer: &signer,
+    ) {
+        setup_test(framework, deployer);
+        assert!(!nft::is_admin_burned(), 1400);
+        nft::burn_admin(deployer);
+        assert!(nft::is_admin_burned(), 1401);
+        nft::propose_nft_admin_transfer(deployer, @0xC2);
+    }
 }

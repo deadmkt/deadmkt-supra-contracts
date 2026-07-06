@@ -836,6 +836,35 @@ module deadmkt::settlement_tests {
     }
 
     // ================================================================
+    // H1: settlement keyburn (this module has NO transfer machinery --
+    // burn_admin is the only way the admin field ever changes)
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt)]
+    #[expected_failure(abort_code = 0x50026, location = deadmkt::settlement)] // E_ADMIN_BURNED=38, permission_denied
+    fun test_h1_settlement_admin_entry_after_burn_aborts(
+        framework: &signer, deployer: &signer,
+    ) {
+        setup_test(framework, deployer);
+        assert!(!settlement::is_admin_burned(), 7300);
+        settlement::burn_admin(deployer);
+        assert!(settlement::is_admin_burned(), 7301);
+        // Any admin entry now aborts E_ADMIN_BURNED -- pause() included,
+        // which is why AOE6 gates burns on "both pause states false" first.
+        settlement::pause(deployer);
+    }
+
+    #[test(framework = @0x1, deployer = @deadmkt)]
+    #[expected_failure(abort_code = 0x50026, location = deadmkt::settlement)]
+    fun test_h1_settlement_double_burn_aborts(
+        framework: &signer, deployer: &signer,
+    ) {
+        setup_test(framework, deployer);
+        settlement::burn_admin(deployer);
+        settlement::burn_admin(deployer);
+    }
+
+    // ================================================================
     // settle_match
     //
     // Fixtures: buyer=nft_id 1 (pubkey1), seller=nft_id 2 (pubkey2).

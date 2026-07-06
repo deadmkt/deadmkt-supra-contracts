@@ -76,6 +76,12 @@ module deadmkt::settlement {
     const E_INVALID_COMMIT_SIG: u64 = 35;
     const E_NOT_BLOCKED: u64 = 36;
     const E_REPORT_TOO_OLD: u64 = 37;  // H2: reported batch outside REPORT_WINDOW_BATCHES
+    const E_ADMIN_BURNED: u64 = 38;    // H1: admin is the keyburn sentinel
+
+    /// H1: keyburn sentinel (mirrors ops_treasury). The settlement admin has
+    /// NO transfer machinery by design (verified 2026-07-06) -- burn_admin is
+    /// the only way the field ever changes, so no resurrection path exists.
+    const BURNED_ADMIN_SENTINEL: address = @0x0;
 
     /// Side constants
     const SIDE_SELL: u8 = 0;
@@ -230,6 +236,13 @@ module deadmkt::settlement {
     struct NFTUnblocked has drop, store {
         nft_id: u64,
         unblocked_by: address,
+        timestamp: u64,
+    }
+
+    #[event]
+    /// H1 keyburn: the settlement admin was replaced with the sentinel.
+    struct AdminKeyBurned has drop, store {
+        previous_admin: address,
         timestamp: u64,
     }
 
@@ -605,6 +618,7 @@ module deadmkt::settlement {
     ) acquires SettlementRegistry, MarketStore {
         let admin_addr = signer::address_of(admin);
         let registry = borrow_global<SettlementRegistry>(@deadmkt);
+        assert!(registry.admin != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == registry.admin, error::permission_denied(E_NOT_ADMIN));
         assert!(min_quantity >= 1, error::invalid_argument(E_INVALID_MIN_QUANTITY));
 
@@ -641,6 +655,7 @@ module deadmkt::settlement {
     ) acquires SettlementRegistry, MarketStore {
         let admin_addr = signer::address_of(admin);
         let registry = borrow_global<SettlementRegistry>(@deadmkt);
+        assert!(registry.admin != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == registry.admin, error::permission_denied(E_NOT_ADMIN));
         assert!(new_min_quantity >= 1, error::invalid_argument(E_INVALID_MIN_QUANTITY));
 
@@ -664,6 +679,7 @@ module deadmkt::settlement {
     ) acquires SettlementRegistry, MarketStore {
         let admin_addr = signer::address_of(admin);
         let registry = borrow_global<SettlementRegistry>(@deadmkt);
+        assert!(registry.admin != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == registry.admin, error::permission_denied(E_NOT_ADMIN));
 
         let store = borrow_global_mut<MarketStore>(@deadmkt);
@@ -684,6 +700,7 @@ module deadmkt::settlement {
     ) acquires SettlementRegistry, MarketStore {
         let admin_addr = signer::address_of(admin);
         let registry = borrow_global<SettlementRegistry>(@deadmkt);
+        assert!(registry.admin != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == registry.admin, error::permission_denied(E_NOT_ADMIN));
 
         let store = borrow_global_mut<MarketStore>(@deadmkt);
@@ -708,6 +725,7 @@ module deadmkt::settlement {
     ) acquires SettlementRegistry, MarketStore {
         let admin_addr = signer::address_of(admin);
         let registry = borrow_global<SettlementRegistry>(@deadmkt);
+        assert!(registry.admin != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == registry.admin, error::permission_denied(E_NOT_ADMIN));
 
         let store = borrow_global_mut<MarketStore>(@deadmkt);
@@ -736,6 +754,7 @@ module deadmkt::settlement {
     ) acquires SettlementRegistry {
         let admin_addr = signer::address_of(admin);
         let registry = borrow_global_mut<SettlementRegistry>(@deadmkt);
+        assert!(registry.admin != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == registry.admin, error::permission_denied(E_NOT_ADMIN));
 
         registry.is_paused = true;
@@ -748,6 +767,7 @@ module deadmkt::settlement {
     ) acquires SettlementRegistry {
         let admin_addr = signer::address_of(admin);
         let registry = borrow_global_mut<SettlementRegistry>(@deadmkt);
+        assert!(registry.admin != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == registry.admin, error::permission_denied(E_NOT_ADMIN));
 
         registry.is_paused = false;
@@ -884,6 +904,7 @@ module deadmkt::settlement {
     ) acquires SettlementRegistry {
         let admin_addr = signer::address_of(admin);
         let registry = borrow_global<SettlementRegistry>(@deadmkt);
+        assert!(registry.admin != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == registry.admin, error::permission_denied(E_NOT_ADMIN));
 
         assert!(
@@ -898,6 +919,32 @@ module deadmkt::settlement {
             unblocked_by: admin_addr,
             timestamp: timestamp::now_seconds(),
         });
+    }
+
+    /// H1 keyburn: replace the settlement admin with the sentinel. One-way.
+    /// After this every admin entry (markets, pause, unblock) aborts
+    /// E_ADMIN_BURNED. No transfer machinery exists in this module, so no
+    /// pending-transfer resurrection guard is needed.
+    public entry fun burn_admin(admin: &signer) acquires SettlementRegistry {
+        let admin_addr = signer::address_of(admin);
+        let registry = borrow_global_mut<SettlementRegistry>(@deadmkt);
+
+        assert!(registry.admin != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
+        assert!(admin_addr == registry.admin, error::permission_denied(E_NOT_ADMIN));
+
+        let previous = registry.admin;
+        registry.admin = BURNED_ADMIN_SENTINEL;
+
+        event::emit(AdminKeyBurned {
+            previous_admin: previous,
+            timestamp: timestamp::now_seconds(),
+        });
+    }
+
+    #[view]
+    /// H1b: true once the settlement admin is the keyburn sentinel.
+    public fun is_admin_burned(): bool acquires SettlementRegistry {
+        borrow_global<SettlementRegistry>(@deadmkt).admin == BURNED_ADMIN_SENTINEL
     }
 
     // ================================================================

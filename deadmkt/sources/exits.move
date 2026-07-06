@@ -82,6 +82,7 @@ module deadmkt::exits {
     use deadmkt::tokens;
     use deadmkt::pool_config;
     use deadmkt::ops_treasury;
+    use deadmkt::settlement;
 
     // ================================================================
     // Error codes
@@ -560,6 +561,24 @@ module deadmkt::exits {
     // ================================================================
     // View helpers
     // ================================================================
+
+    // H1b: full keyburn state in ONE RPC call -- any third party can verify
+    // that all four admin identities are the sentinel. TWO-TIER STORY,
+    // stated honestly: this view verifies CONTRACT identities; CODE
+    // immutability is verified separately against the package registry (the
+    // AOE6 upgrade-policy freeze); EOA-side privileges (the automation
+    // owner) are contained-by-architecture per F7, not burned. The tokens
+    // module has no admin of its own -- it gates on pool_config's, so four
+    // sentinels cover all five modules with admin-gated entries.
+    #[view]
+    public fun keyburn_status(): (bool, bool, bool, bool) {
+        (
+            ops_treasury::is_admin_burned(),
+            pool_config::is_admin_burned(),
+            settlement::is_admin_burned(),
+            nft::is_admin_burned(),
+        )
+    }
 
     // get_bootstrap_n_threshold removed (H3): the lockout has no N-term.
 

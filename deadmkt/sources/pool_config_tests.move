@@ -1155,4 +1155,44 @@ module deadmkt::pool_config_tests {
         // live_nft_count == 0 at init
         pool_config::decrement_live_nft_count_for_test();
     }
+
+    // ================================================================
+    // H1: symmetric keyburn + in-contract resurrection guards
+    // ================================================================
+
+    // Propose transfer -> burn_admin aborts.
+    #[test(framework = @0x1, deployer = @deadmkt)]
+    #[expected_failure(abort_code = 0x30012, location = deadmkt::pool_config)] // E_PENDING_TRANSFER_EXISTS=18, invalid_state
+    fun test_h1_pc_burn_with_pending_transfer_aborts(
+        framework: &signer, deployer: &signer,
+    ) {
+        setup_test(framework, deployer);
+        pool_config::propose_admin_transfer(deployer, @0xC2);
+        pool_config::burn_admin(deployer);
+    }
+
+    // Burn -> confirm aborts E_ADMIN_BURNED (resurrection guard, far end).
+    #[test(framework = @0x1, deployer = @deadmkt, new_admin = @0xC2)]
+    #[expected_failure(abort_code = 0x50017, location = deadmkt::pool_config)] // E_ADMIN_BURNED=23, permission_denied
+    fun test_h1_pc_confirm_after_burn_aborts(
+        framework: &signer, deployer: &signer, new_admin: &signer,
+    ) {
+        setup_test(framework, deployer);
+        pool_config::burn_admin(deployer);
+        assert!(pool_config::is_admin_burned(), 5000);
+        pool_config::confirm_admin_transfer(new_admin);
+    }
+
+    // Post-burn, admin entries abort E_ADMIN_BURNED (not E_NOT_ADMIN).
+    #[test(framework = @0x1, deployer = @deadmkt)]
+    #[expected_failure(abort_code = 0x50017, location = deadmkt::pool_config)]
+    fun test_h1_pc_admin_entry_after_burn_aborts(
+        framework: &signer, deployer: &signer,
+    ) {
+        setup_test(framework, deployer);
+        assert!(!pool_config::is_admin_burned(), 5100);
+        pool_config::burn_admin(deployer);
+        assert!(pool_config::is_admin_burned(), 5101);
+        pool_config::update_min_trade_quantity(deployer, 1000);
+    }
 }

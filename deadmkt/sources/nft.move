@@ -60,6 +60,7 @@ module deadmkt::nft {
     const E_PENDING_TRANSFER_EXISTS: u64 = 14;
     const E_BURN_COOLDOWN: u64 = 15;            // R51: burn_cooldown_seconds not elapsed since deregistration
     const E_INVALID_SPONSOR: u64 = 17;          // sponsor == @0x0 not allowed
+    const E_ADMIN_BURNED: u64 = 18;             // H1: admin is the keyburn sentinel
 
     // ================================================================
     // Constants
@@ -67,6 +68,12 @@ module deadmkt::nft {
 
     /// Default burn cooldown: 1 hour (R51 -- protects commit-violation reporting window)
     const DEFAULT_BURN_COOLDOWN_SECONDS: u64 = 3600;
+
+    /// H1: keyburn sentinel (mirrors ops_treasury). The nft admin is burned
+    /// symmetrically with the other three -- the standard (Section 5 / I8)
+    /// demands every admin identity be verifiably relinquished, and post-H2
+    /// this admin's only remaining act was proposing transfers of itself.
+    const BURNED_ADMIN_SENTINEL: address = @0x0;
 
     /// Ed25519 public key length
     const ED25519_PUBKEY_LENGTH: u64 = 32;
@@ -158,6 +165,13 @@ module deadmkt::nft {
     #[event]
     struct NftAdminTransferCancelled has drop, store {
         cancelled_by: address,
+        timestamp: u64,
+    }
+
+    #[event]
+    /// H1 keyburn: the nft admin was replaced with the sentinel.
+    struct AdminKeyBurned has drop, store {
+        previous_admin: address,
         timestamp: u64,
     }
 
@@ -294,6 +308,7 @@ module deadmkt::nft {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<NftConfig>(@deadmkt);
 
+        assert!(config.admin != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin, error::permission_denied(E_NOT_ADMIN));
         assert!(
             new_admin != @0x0 && new_admin != config.admin,
@@ -323,6 +338,14 @@ module deadmkt::nft {
         let new_admin_addr = signer::address_of(new_admin);
         let config = borrow_global_mut<NftConfig>(@deadmkt);
         let old_admin = config.admin;
+
+        // H1 resurrection guard: a confirm must never overwrite the keyburn
+        // sentinel (burn_admin also refuses to run with a transfer pending --
+        // guarded in-contract at BOTH ends).
+        assert!(
+            old_admin != BURNED_ADMIN_SENTINEL,
+            error::permission_denied(E_ADMIN_BURNED)
+        );
 
         assert!(
             exists<PendingNftAdminTransfer>(old_admin),
@@ -354,6 +377,7 @@ module deadmkt::nft {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<NftConfig>(@deadmkt);
 
+        assert!(config.admin != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin, error::permission_denied(E_NOT_ADMIN));
         assert!(
             exists<PendingNftAdminTransfer>(admin_addr),
@@ -367,6 +391,36 @@ module deadmkt::nft {
             cancelled_by: admin_addr,
             timestamp: timestamp::now_seconds(),
         });
+    }
+
+    /// H1 keyburn: replace the nft admin with the sentinel. One-way.
+    /// Resurrection guard: aborts while an admin transfer is pending (a
+    /// pre-burn pending transfer would otherwise overwrite the sentinel at
+    /// confirm time).
+    public entry fun burn_admin(admin: &signer) acquires NftConfig {
+        let admin_addr = signer::address_of(admin);
+        let config = borrow_global_mut<NftConfig>(@deadmkt);
+
+        assert!(config.admin != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
+        assert!(admin_addr == config.admin, error::permission_denied(E_NOT_ADMIN));
+        assert!(
+            !exists<PendingNftAdminTransfer>(admin_addr),
+            error::already_exists(E_PENDING_TRANSFER_EXISTS)
+        );
+
+        let previous = config.admin;
+        config.admin = BURNED_ADMIN_SENTINEL;
+
+        event::emit(AdminKeyBurned {
+            previous_admin: previous,
+            timestamp: timestamp::now_seconds(),
+        });
+    }
+
+    #[view]
+    /// H1b: true once the nft admin is the keyburn sentinel.
+    public fun is_admin_burned(): bool acquires NftConfig {
+        borrow_global<NftConfig>(@deadmkt).admin == BURNED_ADMIN_SENTINEL
     }
 
     // ================================================================

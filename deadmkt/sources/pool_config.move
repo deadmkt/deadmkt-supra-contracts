@@ -54,12 +54,18 @@ module deadmkt::pool_config {
     const E_INTERVAL_TOO_HIGH: u64 = 20;
     const E_MIN_TRADE_ZERO: u64 = 21;
     const E_LIVE_COUNT_UNDERFLOW: u64 = 22;     // invariant guard: live_nft_count underflow / positivity
+    const E_ADMIN_BURNED: u64 = 23;             // H1: admin is the keyburn sentinel
 
     // ================================================================
     // Constants
     // ================================================================
 
     const ADMIN_TRANSFER_DELAY_BATCHES: u64 = 10;
+
+    /// H1: keyburn sentinel (mirrors ops_treasury). One-way: burn_admin
+    /// replaces the admin with this address; every admin entry then aborts
+    /// E_ADMIN_BURNED.
+    const BURNED_ADMIN_SENTINEL: address = @0x0;
 
     // H2: Quiet-period / report window, in batches. The ONE constant read by
     // BOTH report acceptance (settlement::report_commit_violation STEP 3) and
@@ -291,6 +297,13 @@ module deadmkt::pool_config {
     }
 
     #[event]
+    /// H1 keyburn: the pool_config admin was replaced with the sentinel.
+    struct AdminKeyBurned has drop, store {
+        previous_admin: address,
+        timestamp: u64,
+    }
+
+    #[event]
     struct BatchEpochReset has drop, store {
         anchor_block: u64,
         anchor_batch_id: u64,
@@ -504,6 +517,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, PauseState, BatchParams, BatchEpoch, PendingParamUpdate, PoolConfig {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
 
         let pause = borrow_global_mut<PauseState>(@deadmkt);
@@ -532,6 +546,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, PauseState {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
 
         let pause = borrow_global_mut<PauseState>(@deadmkt);
@@ -563,6 +578,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, BatchParams, BatchEpoch, PendingParamUpdate, PoolConfig {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
         assert!(
             !exists<PendingParamUpdate>(admin_addr),
@@ -627,6 +643,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, PendingParamUpdate {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
         assert!(
             exists<PendingParamUpdate>(admin_addr),
@@ -651,6 +668,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, PoolConfig {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
 
         let pool = borrow_global_mut<PoolConfig>(@deadmkt);
@@ -679,6 +697,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, PoolConfig {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
 
         assert!(target_pool_size >= 1, error::invalid_argument(E_BLOCKS_TOO_LOW));
@@ -709,6 +728,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, PauseState, BatchEpoch {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
 
         let pause = borrow_global<PauseState>(@deadmkt);
@@ -736,6 +756,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, BatchParams, BatchEpoch, PendingParamUpdate, PoolConfig {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
         assert!(
             new_admin != @0x0 && new_admin != config.admin_address,
@@ -775,6 +796,15 @@ module deadmkt::pool_config {
             let config = borrow_global<AdminConfig>(@deadmkt);
             config.admin_address
         };
+
+        // H1 resurrection guard: a confirm must never overwrite the keyburn
+        // sentinel. (burn_admin also refuses to run with a transfer pending,
+        // so this state is doubly unreachable -- guarded in-contract at BOTH
+        // ends, not by checklist.)
+        assert!(
+            old_admin != BURNED_ADMIN_SENTINEL,
+            error::permission_denied(E_ADMIN_BURNED)
+        );
 
         assert!(
             exists<PendingAdminTransfer>(old_admin),
@@ -825,6 +855,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, PendingAdminTransfer {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
         assert!(
             exists<PendingAdminTransfer>(admin_addr),
@@ -841,6 +872,36 @@ module deadmkt::pool_config {
             cancelled_by: admin_addr,
             timestamp: timestamp::now_seconds(),
         });
+    }
+
+    /// H1 keyburn: replace the admin with the sentinel address. One-way.
+    /// After this every admin entry aborts E_ADMIN_BURNED. Resurrection
+    /// guard: aborts while an admin transfer is pending (a pre-burn pending
+    /// transfer would otherwise overwrite the sentinel at confirm time).
+    public entry fun burn_admin(admin: &signer) acquires AdminConfig {
+        let admin_addr = signer::address_of(admin);
+        let config = borrow_global_mut<AdminConfig>(@deadmkt);
+
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
+        assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
+        assert!(
+            !exists<PendingAdminTransfer>(admin_addr),
+            error::invalid_state(E_PENDING_TRANSFER_EXISTS)
+        );
+
+        let previous = config.admin_address;
+        config.admin_address = BURNED_ADMIN_SENTINEL;
+
+        event::emit(AdminKeyBurned {
+            previous_admin: previous,
+            timestamp: timestamp::now_seconds(),
+        });
+    }
+
+    #[view]
+    /// H1b: true once the pool_config admin is the keyburn sentinel.
+    public fun is_admin_burned(): bool acquires AdminConfig {
+        borrow_global<AdminConfig>(@deadmkt).admin_address == BURNED_ADMIN_SENTINEL
     }
 
     // ================================================================
@@ -1077,6 +1138,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, HeartbeatRegistry {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
         assert!(timeout_batches >= 5, error::invalid_argument(E_BLOCKS_TOO_LOW));
 
@@ -1106,6 +1168,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, HeartbeatRegistry {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
         assert!(recommended_interval >= 1, error::invalid_argument(E_BLOCKS_TOO_LOW));
 
@@ -1133,6 +1196,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, HeartbeatRegistry {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
         assert!(sweep_batch_size >= 1, error::invalid_argument(E_BLOCKS_TOO_LOW));
 
@@ -1157,6 +1221,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, TradeConfig {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
 
         let trade_config = borrow_global_mut<TradeConfig>(@deadmkt);

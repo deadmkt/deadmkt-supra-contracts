@@ -39,6 +39,7 @@ module deadmkt::exits_tests {
     use deadmkt::pool_config;
     use deadmkt::escrow;
     use deadmkt::tokens;
+    use deadmkt::settlement;
 
     const TRUSTEE_FUNDING: u64    = 1_000_000_000_000;     // 10,000 SUPRA
     const MINT_FEE: u64           = 100_000_000_000;       // 1,000 SUPRA (AOE5 default)
@@ -1237,5 +1238,35 @@ module deadmkt::exits_tests {
         let _ = mint_only(&t3, 0x07, ben_addr);
         assert!(nft::get_cohort_started_at() == rearm_time, 3403);
         assert!(exits::is_bootstrap_locked(), 3404);
+    }
+
+    // ================================================================
+    // H1b: keyburn_status() reflects each sentinel as its burn lands,
+    // and reads all-four-burned after the full AOE6 sequence
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt)]
+    fun test_h1b_keyburn_status_walk(framework: &signer, deployer: &signer) {
+        setup_test(framework, deployer);
+        settlement::init_for_test(deployer);
+
+        let (ops, pc, set, nft_b) = exits::keyburn_status();
+        assert!(!ops && !pc && !set && !nft_b, 4000);
+
+        ops_treasury::burn_admin(deployer);
+        let (ops, pc, set, nft_b) = exits::keyburn_status();
+        assert!(ops && !pc && !set && !nft_b, 4001);
+
+        pool_config::burn_admin(deployer);
+        let (ops, pc, set, nft_b) = exits::keyburn_status();
+        assert!(ops && pc && !set && !nft_b, 4002);
+
+        settlement::burn_admin(deployer);
+        let (ops, pc, set, nft_b) = exits::keyburn_status();
+        assert!(ops && pc && set && !nft_b, 4003);
+
+        nft::burn_admin(deployer);
+        let (ops, pc, set, nft_b) = exits::keyburn_status();
+        assert!(ops && pc && set && nft_b, 4004);
     }
 }
