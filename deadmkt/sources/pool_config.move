@@ -61,6 +61,24 @@ module deadmkt::pool_config {
 
     const ADMIN_TRANSFER_DELAY_BATCHES: u64 = 10;
 
+    // H2: Quiet-period / report window, in batches. The ONE constant read by
+    // BOTH report acceptance (settlement::report_commit_violation STEP 3) and
+    // the burn quiet gate (exits::burn_trustee_nft) -- coupling them to a
+    // single value is what makes the report/burn PARTITION hold: there is no
+    // batch in which a report is still acceptable and the burn gate passes
+    // (H7 lemma c). Batch-denominated (block height), NOT wall-clock, so
+    // burns survive total network death.
+    //
+    // Hours-scale by design: post-H5 this prices access to the imbalanced
+    // remainder of member capital, so it must be a bounded delay, not days.
+    //
+    // PLACEHOLDER VALUE pending the AOE5-M measurement pass:
+    //   REPORT_WINDOW_BATCHES = target_hours / measured_batch_duration.
+    // At the init default of 20 blocks/batch and ~1s blocks, 720 batches is
+    // roughly 4 hours. Calibrate before the AOE6 package freeze.
+    // Floor: 0 < K (spec pin + pinning unit test; no update path exists).
+    const REPORT_WINDOW_BATCHES: u64 = 720;
+
     /// Gossip wire protocol version. Nodes compare this against their local
     /// PROTOCOL_VERSION on startup. Mismatch = node binary is out of date.
     /// Bump when GossipMessage enum or settlement ABI changes in a breaking way.
@@ -153,6 +171,15 @@ module deadmkt::pool_config {
         blocked_at_batch: u64,
         enforcement_at_batch: u64,
         commit_count: u64,
+    }
+
+    // H2: last-settled-batch stamps -- the quiet clock's state. Written by
+    // settlement::settle_match for BOTH parties (friend); read by the exits
+    // burn gate. Heartbeats, deposits and claims do NOT write this stamp:
+    // staying alive while quiet-clocking toward exit is intended. An absent
+    // stamp reads as quiet (a never-settled member may burn -- W2).
+    struct SettlementStamps has key {
+        stamps: Table<u64, u64>,          // nft_id -> batch id of last settle_match participation
     }
 
     /// Heartbeat liveness registry. Tracks which NFTs have active heartbeats.
@@ -357,6 +384,10 @@ module deadmkt::pool_config {
 
         move_to(deployer, BlockedRegistry {
             records: table::new(),
+        });
+
+        move_to(deployer, SettlementStamps {
+            stamps: table::new(),
         });
 
         // PC1: timeout_batches bumped from 50 to 500 to match the
@@ -1362,6 +1393,60 @@ module deadmkt::pool_config {
     }
 
     // ================================================================
+    // H2: SettlementStamps -- friend write (settlement) + public views
+    // ================================================================
+
+    /// Stamp nft_id's quiet clock at the current batch. Called by
+    /// settlement::settle_match for both parties of every settled match --
+    /// the ONLY writer (heartbeats/deposits/claims never stamp).
+    public(friend) fun record_settlement_stamp(nft_id: u64)
+        acquires SettlementStamps, BatchParams, BatchEpoch
+    {
+        let current_batch = compute_batch_id_raw();
+        let s = borrow_global_mut<SettlementStamps>(@deadmkt);
+        if (table::contains(&s.stamps, nft_id)) {
+            *table::borrow_mut(&mut s.stamps, nft_id) = current_batch;
+        } else {
+            table::add(&mut s.stamps, nft_id, current_batch);
+        };
+    }
+
+    #[view]
+    /// The ONE quiet-period/report-window constant (H2). Both
+    /// settlement::report_commit_violation and exits::burn_trustee_nft MUST
+    /// read this accessor -- never a second number.
+    public fun get_report_window_batches(): u64 { REPORT_WINDOW_BATCHES }
+
+    #[view]
+    /// (has_stamp, last_settled_batch). (false, 0) if the NFT never settled.
+    public fun get_last_settled_batch(nft_id: u64): (bool, u64) acquires SettlementStamps {
+        let s = borrow_global<SettlementStamps>(@deadmkt);
+        if (table::contains(&s.stamps, nft_id)) {
+            (true, *table::borrow(&s.stamps, nft_id))
+        } else {
+            (false, 0)
+        }
+    }
+
+    #[view]
+    /// H2 quiet predicate: true when the NFT has not participated in a
+    /// settlement within the last REPORT_WINDOW_BATCHES batches. An absent
+    /// stamp reads quiet (never-settled member -- W2). INCLUSIVE-ABORT
+    /// convention (standing rule 5): at exactly stamp + K the member is NOT
+    /// yet quiet (a burn aborts); at stamp + K + 1 it proceeds.
+    public fun is_quiet(nft_id: u64): bool
+        acquires SettlementStamps, BatchParams, BatchEpoch, AdminConfig, PendingParamUpdate, PoolConfig
+    {
+        let s = borrow_global<SettlementStamps>(@deadmkt);
+        if (!table::contains(&s.stamps, nft_id)) {
+            return true
+        };
+        let stamp = *table::borrow(&s.stamps, nft_id);
+        let current_batch = get_current_batch_id();
+        current_batch > stamp + REPORT_WINDOW_BATCHES
+    }
+
+    // ================================================================
     // R50: BlockedRegistry -- public view functions (escrow + settlement read)
     // ================================================================
 
@@ -1449,5 +1534,29 @@ module deadmkt::pool_config {
     /// deregister/decrement path (E_LIVE_COUNT_UNDERFLOW).
     public fun decrement_live_nft_count_for_test() acquires PoolConfig {
         decrement_live_nft_count()
+    }
+
+    #[test_only]
+    /// Test helper: write a quiet-clock stamp directly, standing in for a
+    /// settlement::settle_match participation (which needs full signed-order
+    /// fixtures). Used by the H2 quiet-gate boundary tests.
+    public fun set_settlement_stamp_for_test(nft_id: u64, batch: u64) acquires SettlementStamps {
+        let s = borrow_global_mut<SettlementStamps>(@deadmkt);
+        if (table::contains(&s.stamps, nft_id)) {
+            *table::borrow_mut(&mut s.stamps, nft_id) = batch;
+        } else {
+            table::add(&mut s.stamps, nft_id, batch);
+        };
+    }
+
+    #[test_only]
+    /// Test helper: jump the batch clock to `batch_id` by re-anchoring the
+    /// epoch at the current block. Lets hours-scale window tests (the
+    /// REPORT_WINDOW_BATCHES quiet gate, enforcement delays) reach high batch
+    /// counts without emitting thousands of block events.
+    public fun set_batch_id_for_test(batch_id: u64) acquires BatchEpoch {
+        let epoch = borrow_global_mut<BatchEpoch>(@deadmkt);
+        epoch.anchor_block = block::get_current_block_height();
+        epoch.anchor_batch_id = batch_id;
     }
 }

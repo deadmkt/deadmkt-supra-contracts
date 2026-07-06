@@ -26,6 +26,7 @@ module deadmkt::tokens_tests {
     use deadmkt::pool_config;
     use deadmkt::tokens;
     use deadmkt::ops_treasury;
+    use deadmkt::exits;
 
     // ================================================================
     // Constants
@@ -2337,5 +2338,79 @@ module deadmkt::tokens_tests {
         advance_time(framework, 31 * SECONDS_PER_DAY);
         pool_config::block_nft_for_test(nft_id, @0xDEAD, 9999);
         tokens::claim_all_as_supra(trustee, nft_id, signer::address_of(ben));
+    }
+
+    // ================================================================
+    // T-TK-H4: resolve_inactive unlocks a dead trustee's EXPIRED lock
+    // back into escrow (the F4 lock arm -- post-expiry unlock performed
+    // permissionlessly, tokens handed to the exit conversion via escrow)
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE, janitor = @0xFACE)]
+    fun test_tk_h4_resolve_unlocks_expired_lock(
+        framework: &signer, deployer: &signer,
+        trustee: &signer, ben: &signer, janitor: &signer,
+    ) acquires TestMintCap {
+        let nft_id = setup_registered_trader(framework, deployer, trustee,
+            signer::address_of(ben), EVEN_SUPRA);
+        let trustee_addr = signer::address_of(trustee);
+        tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
+        tokens::claim_mint(trustee);
+
+        // Lock 0.1 EMM for 1 hour, then the trustee goes dark.
+        let lock_amount = 10000000;
+        tokens::lock_from_escrow(trustee, 0, lock_amount, 3600);
+        let emm_meta = tokens::get_metadata_address(0);
+        let escrow_emm_before = escrow::get_balance(nft_id, emm_meta);
+        assert!(tokens::has_active_locks(trustee_addr), 9000);
+
+        // Past holding period (30d) + REACTIVATE_GRACE (2d): abandoned; the
+        // 1-hour lock expired long ago.
+        advance_time(framework, 32 * SECONDS_PER_DAY + 1);
+        assert!(exits::is_abandoned(nft_id), 9001);
+        assert!(tokens::has_expired_unclaimed_locks(trustee_addr), 9002);
+
+        account::create_account_for_test(signer::address_of(janitor));
+        exits::resolve_inactive(janitor, nft_id);
+
+        // Lock drained back into the trustee's escrow ledger; nothing
+        // pending remains (H7 lemma b).
+        assert!(escrow::get_balance(nft_id, emm_meta) == escrow_emm_before + lock_amount, 9003);
+        assert!(!tokens::has_expired_unclaimed_locks(trustee_addr), 9004);
+        assert!(!tokens::has_pending_state(trustee_addr), 9005);
+    }
+
+    // ================================================================
+    // T-TK-H4b: resolve_inactive leaves an UNEXPIRED lock alone -- the F4
+    // wait-out (a lock is a market supply signal; never broken, not even
+    // for the dead). With only an unexpired lock pending, there is nothing
+    // resolvable YET -> E_NOTHING_TO_RESOLVE.
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE, janitor = @0xFACE)]
+    #[expected_failure(abort_code = 0x3000D, location = deadmkt::exits)]
+    fun test_tk_h4_resolve_waits_out_unexpired_lock(
+        framework: &signer, deployer: &signer,
+        trustee: &signer, ben: &signer, janitor: &signer,
+    ) acquires TestMintCap {
+        let nft_id = setup_registered_trader(framework, deployer, trustee,
+            signer::address_of(ben), EVEN_SUPRA);
+        let trustee_addr = signer::address_of(trustee);
+        tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
+        tokens::claim_mint(trustee);
+
+        // Lock for ~40 days: still unexpired when the trustee is already
+        // abandoned at day 32 (max_lock_duration default is 30d; use the
+        // admin path to widen it for the fixture).
+        tokens::update_lock_config(deployer, 3600, 90 * SECONDS_PER_DAY);
+        tokens::lock_from_escrow(trustee, 0, 10000000, 40 * SECONDS_PER_DAY);
+
+        advance_time(framework, 32 * SECONDS_PER_DAY + 1);
+        assert!(exits::is_abandoned(nft_id), 9100);
+        assert!(tokens::has_active_locks(trustee_addr), 9101);
+        assert!(!tokens::has_expired_unclaimed_locks(trustee_addr), 9102);
+
+        account::create_account_for_test(signer::address_of(janitor));
+        exits::resolve_inactive(janitor, nft_id);
     }
 }

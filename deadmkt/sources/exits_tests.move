@@ -3,7 +3,10 @@
 // Covers (DMKT14: single-call burn_trustee_nft, no request step, no beneficiary):
 //   - bootstrap lockout (blocks during window, clears at 24h)
 //   - burn_trustee_nft full flow (carve-out, decay refund, refund routing)
-//   - R51 burn cooldown carry-forward
+//   - H2 quiet-period gate (blocked-grace freeze, quiet-clock boundary,
+//     never-settled burn, deregistered-burns-immediately -- R51 deleted)
+//   - H4 dead-trustee resolution (is_abandoned phases, resolve_inactive
+//     arms, pending-state trio at burn, NftMintState teardown)
 //   - Last-NFT carve-out (refund = entire treasury balance)
 //   - Decay formula at concrete tenure values
 //   - View accessors
@@ -42,7 +45,9 @@ module deadmkt::exits_tests {
     const DECAY_PER_PERIOD: u64   = 5_000_000_000;         // 50 SUPRA
     const DECAY_PERIOD_SECS: u64  = 2_592_000;             // 30 days
     const BOOTSTRAP_GRACE_SECS: u64 = 86_400;              // 24 hours
-    const BURN_COOLDOWN_SECS: u64 = 3600;                  // 1 hour (R51 default)
+    // Registered-arm abandonment horizon for the mint_and_register fixture:
+    // holding_period 30 days + REACTIVATE_GRACE_SECS (2 days), + 1s strict.
+    const ABANDONED_AFTER_SECS: u64 = 32 * 86_400 + 1;
 
     struct TestMintCap has key {
         mint_cap: coin::MintCapability<SupraCoin>,
@@ -109,6 +114,15 @@ module deadmkt::exits_tests {
     fun advance_time(_framework: &signer, seconds: u64) {
         let current = timestamp::now_seconds();
         timestamp::update_global_time_for_test_secs(current + seconds);
+    }
+
+    fun advance_blocks(_framework: &signer, n: u64) {
+        let vm = account::create_signer_for_test(@0x0);
+        let i = 0;
+        while (i < n) {
+            block::emit_writeset_block_event(&vm, @0x0);
+            i = i + 1;
+        };
     }
 
     /// Mint a fresh trader without escrow registration. Returns nft_id.
@@ -291,10 +305,12 @@ module deadmkt::exits_tests {
     }
 
     // ================================================================
-    // T10: execute aborts with R51 cooldown when deregistered recently
+    // T10: deregistered NFT burns IMMEDIATELY -- R51 is deleted (H2)
     //
-    // Use 5 NFTs to clear the count-based lockout, dereg one, attempt burn
-    // immediately -> E_BURN_COOLDOWN.
+    // The quiet-period gate replaced the deregister cooldown: burn delay now
+    // attaches to settlement activity, not deregistration. A trustee who
+    // deregisters (never having settled) may burn in the same block.
+    // Deregistered keeps only heartbeat-release semantics.
     // ================================================================
 
     #[test(
@@ -302,8 +318,7 @@ module deadmkt::exits_tests {
         t1 = @0xA1, t2 = @0xA2, t3 = @0xA3, t4 = @0xA4, t5 = @0xA5,
         beneficiary = @0xB1,
     )]
-    #[expected_failure(abort_code = 0x50006, location = deadmkt::exits)]
-    fun test_t10_burn_blocked_by_r51_cooldown(
+    fun test_t10_deregistered_burns_immediately(
         framework: &signer, deployer: &signer,
         t1: &signer, t2: &signer, t3: &signer, t4: &signer, t5: &signer,
         beneficiary: &signer,
@@ -317,20 +332,16 @@ module deadmkt::exits_tests {
         let _ = mint_and_register(t4, 0x04, ben_addr);
         let _ = mint_and_register(t5, 0x05, ben_addr);
 
-        // N = 5: count-based lockout cleared. Belt-and-braces: also advance
-        // time so even if N drops below 5 mid-test (because deregister
-        // decrements live_nft_count) the lockout's time gate has expired.
         advance_time(framework, BOOTSTRAP_GRACE_SECS + 1);
         assert!(!exits::is_bootstrap_locked(), 1000);
 
-        // Trustee t1 deregisters its own NFT -> records dereg timestamp.
-        // (deregister_trader requires caller == trustee.)
+        // Trustee t1 deregisters, then burns with NO cooldown wait: never
+        // settled -> quiet clock reads quiet -> burn passes immediately.
         escrow::deregister_trader(t1, nft1);
         assert!(nft::was_deregistered(nft1), 1001);
 
-        // Try to burn well before the 1-hour cooldown elapses.
         exits::burn_trustee_nft(t1, nft1, ben_addr);
-        // ^^^ aborts E_BURN_COOLDOWN (0x50006).
+        assert!(nft::is_burned(nft1), 1002);
     }
 
     // ================================================================
@@ -570,7 +581,10 @@ module deadmkt::exits_tests {
         t1 = @0xA1, t2 = @0xA2, t3 = @0xA3, t4 = @0xA4, t5 = @0xA5,
         beneficiary = @0xB1,
     )]
-    #[expected_failure(abort_code = 0x30009, location = deadmkt::exits)]
+    // H4: the pending-state trio now aborts inside
+    // tokens::assert_no_pending_state -- E_HAS_PENDING_MINT = 6,
+    // invalid_state (0x30006), location tokens.
+    #[expected_failure(abort_code = 0x30006, location = deadmkt::tokens)]
     fun test_t15_pending_mint_blocks_exit(
         framework: &signer, deployer: &signer,
         t1: &signer, t2: &signer, t3: &signer, t4: &signer, t5: &signer,
@@ -598,8 +612,8 @@ module deadmkt::exits_tests {
         );
         assert!(tokens::has_pending_mint(signer::address_of(t1)), 1500);
 
-        // rev6 guard: aborts with E_PENDING_MINT_ACTIVE
-        // (error::invalid_state = 0x3, code 9 -> 0x30009)
+        // Pending-state trio guard 1: aborts with tokens::E_HAS_PENDING_MINT
+        // (error::invalid_state = 0x3, code 6 -> 0x30006)
         exits::burn_trustee_nft(t1, nft1, ben_addr);
     }
 
@@ -641,5 +655,377 @@ module deadmkt::exits_tests {
 
         exits::burn_trustee_nft(t1, nft1, ben_addr);
         assert!(nft::is_burned(nft1), 1602);
+        // H4: the burn tears down NftMintState (no burned-address dVRF
+        // interactions; re-mint at this address reads as a first mint).
+        assert!(!tokens::mint_state_exists_for_test(t1_addr), 1603);
+    }
+
+    // ================================================================
+    // H2-1: blocked NFT cannot burn during the enforcement grace window
+    // ================================================================
+
+    #[test(
+        framework = @0x1, deployer = @deadmkt,
+        t1 = @0xA1, t2 = @0xA2, t3 = @0xA3, t4 = @0xA4, t5 = @0xA5,
+        beneficiary = @0xB1,
+    )]
+    #[expected_failure(abort_code = 0x5000B, location = deadmkt::exits)]
+    fun test_h2_blocked_burn_during_grace_aborts(
+        framework: &signer, deployer: &signer,
+        t1: &signer, t2: &signer, t3: &signer, t4: &signer, t5: &signer,
+        beneficiary: &signer,
+    ) acquires TestMintCap {
+        setup_test(framework, deployer);
+        let ben_addr = signer::address_of(beneficiary);
+
+        let nft1 = mint_and_register(t1, 0x01, ben_addr);
+        let _ = mint_and_register(t2, 0x02, ben_addr);
+        let _ = mint_and_register(t3, 0x03, ben_addr);
+        let _ = mint_and_register(t4, 0x04, ben_addr);
+        let _ = mint_and_register(t5, 0x05, ben_addr);
+        advance_time(framework, BOOTSTRAP_GRACE_SECS + 1);
+
+        // Block nft1 with enforcement far in the future -> grace running.
+        pool_config::block_nft_for_test(nft1, @0xFACE, 1_000_000);
+        assert!(!pool_config::is_enforcement_active(nft1), 1700);
+
+        // E_BLOCKED_GRACE (permission_denied(11) = 0x5000B).
+        exits::burn_trustee_nft(t1, nft1, ben_addr);
+    }
+
+    // ================================================================
+    // H2-2: blocked NFT burns once enforcement is active -- never a flat
+    // !is_blocked (post-keyburn unblock_nft is dead; a permanent block would
+    // be a permanent dead-end)
+    // ================================================================
+
+    #[test(
+        framework = @0x1, deployer = @deadmkt,
+        t1 = @0xA1, t2 = @0xA2, t3 = @0xA3, t4 = @0xA4, t5 = @0xA5,
+        beneficiary = @0xB1,
+    )]
+    fun test_h2_blocked_burn_after_enforcement_succeeds(
+        framework: &signer, deployer: &signer,
+        t1: &signer, t2: &signer, t3: &signer, t4: &signer, t5: &signer,
+        beneficiary: &signer,
+    ) acquires TestMintCap {
+        setup_test(framework, deployer);
+        let ben_addr = signer::address_of(beneficiary);
+
+        let nft1 = mint_and_register(t1, 0x01, ben_addr);
+        let _ = mint_and_register(t2, 0x02, ben_addr);
+        let _ = mint_and_register(t3, 0x03, ben_addr);
+        let _ = mint_and_register(t4, 0x04, ben_addr);
+        let _ = mint_and_register(t5, 0x05, ben_addr);
+        advance_time(framework, BOOTSTRAP_GRACE_SECS + 1);
+
+        // Block nft1 with enforcement_at_batch = 0 -> already active.
+        pool_config::block_nft_for_test(nft1, @0xFACE, 0);
+        assert!(pool_config::is_enforcement_active(nft1), 1800);
+
+        exits::burn_trustee_nft(t1, nft1, ben_addr);
+        assert!(nft::is_burned(nft1), 1801);
+    }
+
+    // ================================================================
+    // H2-3/H2-4: quiet-clock boundary (W3 partition, burn side).
+    // At stamp + K the burn ABORTS (and, per the settlement_tests pair, a
+    // report on the stamp batch is still accepted); at stamp + K + 1 it
+    // proceeds (and the report is rejected). Both sides read the ONE
+    // constant pool_config::get_report_window_batches().
+    // ================================================================
+
+    #[test(
+        framework = @0x1, deployer = @deadmkt,
+        t1 = @0xA1, t2 = @0xA2, t3 = @0xA3, t4 = @0xA4, t5 = @0xA5,
+        beneficiary = @0xB1,
+    )]
+    #[expected_failure(abort_code = 0x3000A, location = deadmkt::exits)]
+    fun test_h2_burn_at_quiet_boundary_aborts(
+        framework: &signer, deployer: &signer,
+        t1: &signer, t2: &signer, t3: &signer, t4: &signer, t5: &signer,
+        beneficiary: &signer,
+    ) acquires TestMintCap {
+        setup_test(framework, deployer);
+        let ben_addr = signer::address_of(beneficiary);
+
+        let nft1 = mint_and_register(t1, 0x01, ben_addr);
+        let _ = mint_and_register(t2, 0x02, ben_addr);
+        let _ = mint_and_register(t3, 0x03, ben_addr);
+        let _ = mint_and_register(t4, 0x04, ben_addr);
+        let _ = mint_and_register(t5, 0x05, ben_addr);
+        advance_time(framework, BOOTSTRAP_GRACE_SECS + 1);
+
+        // Stamp a settle at batch 100, jump to exactly stamp + K.
+        let k = pool_config::get_report_window_batches();
+        pool_config::set_settlement_stamp_for_test(nft1, 100);
+        pool_config::set_batch_id_for_test(100 + k);
+        assert!(!pool_config::is_quiet(nft1), 1900);
+
+        // E_NOT_QUIET (invalid_state(10) = 0x3000A).
+        exits::burn_trustee_nft(t1, nft1, ben_addr);
+    }
+
+    #[test(
+        framework = @0x1, deployer = @deadmkt,
+        t1 = @0xA1, t2 = @0xA2, t3 = @0xA3, t4 = @0xA4, t5 = @0xA5,
+        beneficiary = @0xB1,
+    )]
+    fun test_h2_burn_past_quiet_boundary_succeeds(
+        framework: &signer, deployer: &signer,
+        t1: &signer, t2: &signer, t3: &signer, t4: &signer, t5: &signer,
+        beneficiary: &signer,
+    ) acquires TestMintCap {
+        setup_test(framework, deployer);
+        let ben_addr = signer::address_of(beneficiary);
+
+        let nft1 = mint_and_register(t1, 0x01, ben_addr);
+        let _ = mint_and_register(t2, 0x02, ben_addr);
+        let _ = mint_and_register(t3, 0x03, ben_addr);
+        let _ = mint_and_register(t4, 0x04, ben_addr);
+        let _ = mint_and_register(t5, 0x05, ben_addr);
+        advance_time(framework, BOOTSTRAP_GRACE_SECS + 1);
+
+        let k = pool_config::get_report_window_batches();
+        pool_config::set_settlement_stamp_for_test(nft1, 100);
+        pool_config::set_batch_id_for_test(100 + k + 1);
+        assert!(pool_config::is_quiet(nft1), 2000);
+
+        exits::burn_trustee_nft(t1, nft1, ben_addr);
+        assert!(nft::is_burned(nft1), 2001);
+    }
+
+    // ================================================================
+    // H2-5 (W2): never-settled burn -- an absent stamp reads quiet.
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1, beneficiary = @0xA2)]
+    fun test_h2_never_settled_burn_succeeds(
+        framework: &signer, deployer: &signer, trustee: &signer, beneficiary: &signer,
+    ) acquires TestMintCap {
+        setup_test(framework, deployer);
+        let nft_id = mint_and_register(trustee, 0xAA, signer::address_of(beneficiary));
+        advance_time(framework, BOOTSTRAP_GRACE_SECS + 1);
+
+        // No settlement ever happened: absent stamp != abort (W2).
+        let (has_stamp, _) = pool_config::get_last_settled_batch(nft_id);
+        assert!(!has_stamp, 2100);
+        assert!(pool_config::is_quiet(nft_id), 2101);
+
+        exits::burn_trustee_nft(trustee, nft_id, signer::address_of(beneficiary));
+        assert!(nft::is_burned(nft_id), 2102);
+    }
+
+    // ================================================================
+    // H4-1: resolve_inactive on a still-recoverable trustee aborts
+    // (inside the inactivity + REACTIVATE_GRACE window = NOT abandoned)
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1, janitor = @0xC1)]
+    #[expected_failure(abort_code = 0x5000C, location = deadmkt::exits)]
+    fun test_h4_resolve_recovering_trustee_aborts(
+        framework: &signer, deployer: &signer, trustee: &signer, janitor: &signer,
+    ) acquires TestMintCap {
+        setup_test(framework, deployer);
+        let nft_id = mint_and_register(trustee, 0xAA, @0xB1);
+
+        // 31 days: past the 30-day inactivity expiry (is_active false) but
+        // INSIDE the 2-day reactivate grace -> recoverable, NOT abandoned.
+        advance_time(framework, 31 * 86_400);
+        assert!(!escrow::is_active(nft_id), 2200);
+        assert!(!exits::is_abandoned(nft_id), 2201);
+
+        fund_account(signer::address_of(janitor), 0);
+        // E_NOT_ABANDONED (permission_denied(12) = 0x5000C).
+        exits::resolve_inactive(janitor, nft_id);
+    }
+
+    // ================================================================
+    // H4-2: fallback burn inside the recovery grace aborts likewise --
+    // one threshold for ALL third-party intervention (no griefing window
+    // between reap and reactivate)
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1, janitor = @0xC1)]
+    #[expected_failure(abort_code = 0x50005, location = deadmkt::exits)]
+    fun test_h4_fallback_burn_inside_recovery_grace_aborts(
+        framework: &signer, deployer: &signer, trustee: &signer, janitor: &signer,
+    ) acquires TestMintCap {
+        setup_test(framework, deployer);
+        let nft_id = mint_and_register(trustee, 0xAA, @0xB1);
+
+        advance_time(framework, 31 * 86_400);
+        assert!(!escrow::is_active(nft_id), 2300);
+
+        let janitor_addr = signer::address_of(janitor);
+        fund_account(janitor_addr, 0);
+        // Pre-H2 gate (!is_active) would have allowed this. Now:
+        // E_NOT_TRUSTEE_OR_INACTIVE (permission_denied(5) = 0x50005).
+        exits::burn_trustee_nft(janitor, nft_id, janitor_addr);
+    }
+
+    // ================================================================
+    // H4-3: join-griefing closed -- fallback burn on a FRESH unregistered
+    // mint aborts inside UNREGISTERED_GRACE, proceeds after it
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1, attacker = @0xC1)]
+    #[expected_failure(abort_code = 0x50005, location = deadmkt::exits)]
+    fun test_h4_fallback_burn_unregistered_inside_grace_aborts(
+        framework: &signer, deployer: &signer, trustee: &signer, attacker: &signer,
+    ) acquires TestMintCap {
+        setup_test(framework, deployer);
+        // Minted, never registered: no WithdrawalConfig, is_active false --
+        // the exact join-griefing shape (third hostile-burn appearance, F4).
+        let nft_id = mint_only(trustee, 0xAA, @0xB1);
+
+        // Clear the bootstrap lockout's time gate but stay well inside
+        // UNREGISTERED_GRACE (30 days).
+        advance_time(framework, BOOTSTRAP_GRACE_SECS + 1);
+        assert!(!exits::is_abandoned(nft_id), 2400);
+
+        let attacker_addr = signer::address_of(attacker);
+        fund_account(attacker_addr, 0);
+        exits::burn_trustee_nft(attacker, nft_id, attacker_addr);
+    }
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1, janitor = @0xC1)]
+    fun test_h4_fallback_burn_unregistered_after_grace_succeeds(
+        framework: &signer, deployer: &signer, trustee: &signer, janitor: &signer,
+    ) acquires TestMintCap {
+        setup_test(framework, deployer);
+        let trustee_addr = signer::address_of(trustee);
+        let nft_id = mint_only(trustee, 0xAA, @0xB1);
+
+        // Past created_at + UNREGISTERED_GRACE (strict >): judgeable.
+        advance_time(framework, nft::get_unregistered_grace_secs() + 1);
+        assert!(exits::is_abandoned(nft_id), 2500);
+
+        let janitor_addr = signer::address_of(janitor);
+        fund_account(janitor_addr, 0);
+        let sponsor_before = coin::balance<SupraCoin>(trustee_addr);
+
+        exits::burn_trustee_nft(janitor, nft_id, janitor_addr);
+
+        assert!(nft::is_burned(nft_id), 2501);
+        // Anti-theft: sponsor (= trustee in this fixture) got the refund;
+        // the janitor's supplied recipient received nothing (empty escrow).
+        assert!(coin::balance<SupraCoin>(trustee_addr) > sponsor_before, 2502);
+        assert!(coin::balance<SupraCoin>(janitor_addr) == 0, 2503);
+    }
+
+    // ================================================================
+    // H4-4: resolve_inactive clears a dead trustee's pending mint --
+    // backing SUPRA refunded to the TRUSTEE wallet, then the fallback
+    // burn passes (lemma b: after resolve, has_pending_state is false)
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1, janitor = @0xC1)]
+    fun test_h4_resolve_pending_mint_then_fallback_burn(
+        framework: &signer, deployer: &signer, trustee: &signer, janitor: &signer,
+    ) acquires TestMintCap {
+        setup_test(framework, deployer);
+        let trustee_addr = signer::address_of(trustee);
+        let nft_id = mint_and_register(trustee, 0xAA, @0xB1);
+
+        // Trustee has an unclaimed pending mint; its SUPRA backing sits in
+        // PendingMintEscrow (fund it to mirror the real request_mint flow).
+        let supra_cost = 100_000_000_000;
+        tokens::set_pending_mint_for_test(
+            trustee, 100_000, 100_000, 100_000, supra_cost,
+            timestamp::now_seconds() + 691_200,
+        );
+        fund_account(tokens::get_pending_escrow_addr(), supra_cost);
+
+        // Trustee dies: past holding period + reactivate grace.
+        advance_time(framework, ABANDONED_AFTER_SECS);
+        assert!(exits::is_abandoned(nft_id), 2600);
+        assert!(tokens::has_pending_state(trustee_addr), 2601);
+
+        let janitor_addr = signer::address_of(janitor);
+        fund_account(janitor_addr, 0);
+        let trustee_before = coin::balance<SupraCoin>(trustee_addr);
+
+        exits::resolve_inactive(janitor, nft_id);
+
+        // Anti-theft: refund went to the trustee, not the janitor.
+        assert!(coin::balance<SupraCoin>(trustee_addr) == trustee_before + supra_cost, 2602);
+        assert!(coin::balance<SupraCoin>(janitor_addr) == 0, 2603);
+        // Lemma (b): nothing pending remains.
+        assert!(!tokens::has_pending_state(trustee_addr), 2604);
+
+        // The then-passing fallback burn.
+        exits::burn_trustee_nft(janitor, nft_id, janitor_addr);
+        assert!(nft::is_burned(nft_id), 2605);
+    }
+
+    // ================================================================
+    // H4-5: resolve_inactive with NOTHING to resolve aborts (W5 -- totality
+    // over the empty cell, never a silent success)
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1, janitor = @0xC1)]
+    #[expected_failure(abort_code = 0x3000D, location = deadmkt::exits)]
+    fun test_h4_resolve_nothing_aborts(
+        framework: &signer, deployer: &signer, trustee: &signer, janitor: &signer,
+    ) acquires TestMintCap {
+        setup_test(framework, deployer);
+        let nft_id = mint_and_register(trustee, 0xAA, @0xB1);
+
+        advance_time(framework, ABANDONED_AFTER_SECS);
+        assert!(exits::is_abandoned(nft_id), 2700);
+
+        fund_account(signer::address_of(janitor), 0);
+        // E_NOTHING_TO_RESOLVE (invalid_state(13) = 0x3000D).
+        exits::resolve_inactive(janitor, nft_id);
+    }
+
+    // ================================================================
+    // H4-6: burning while the global dVRF trigger aborts (trio guard 2 --
+    // no stranded 6-in-7 roll), and resolve_inactive clears the trigger
+    // with the refund forced to the trustee
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1, beneficiary = @0xB1)]
+    #[expected_failure(abort_code = 0x30007, location = deadmkt::tokens)]
+    fun test_h4_burn_while_dvrf_trigger_aborts(
+        framework: &signer, deployer: &signer, trustee: &signer, beneficiary: &signer,
+    ) acquires TestMintCap {
+        setup_test(framework, deployer);
+        let trustee_addr = signer::address_of(trustee);
+        let nft_id = mint_and_register(trustee, 0xAA, signer::address_of(beneficiary));
+        advance_time(framework, BOOTSTRAP_GRACE_SECS + 1);
+
+        tokens::set_dvrf_trigger_for_test(trustee_addr, 100_000_000_000);
+
+        // tokens::E_IS_DVRF_TRIGGER (invalid_state(7) = 0x30007).
+        exits::burn_trustee_nft(trustee, nft_id, signer::address_of(beneficiary));
+    }
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xA1, janitor = @0xC1)]
+    fun test_h4_resolve_dvrf_trigger_refunds_trustee(
+        framework: &signer, deployer: &signer, trustee: &signer, janitor: &signer,
+    ) acquires TestMintCap {
+        setup_test(framework, deployer);
+        let trustee_addr = signer::address_of(trustee);
+        let nft_id = mint_and_register(trustee, 0xAA, @0xB1);
+
+        let committed = 100_000_000_000;
+        tokens::set_dvrf_trigger_for_test(trustee_addr, committed);
+        fund_account(tokens::get_pending_escrow_addr(), committed);
+
+        // Dead trustee + the dVRF timeout elapsed (default 100 blocks) --
+        // resolve never breaks an in-flight dVRF request.
+        advance_time(framework, ABANDONED_AFTER_SECS);
+        advance_blocks(framework, 101);
+        assert!(exits::is_abandoned(nft_id), 2800);
+
+        fund_account(signer::address_of(janitor), 0);
+        let trustee_before = coin::balance<SupraCoin>(trustee_addr);
+
+        exits::resolve_inactive(janitor, nft_id);
+
+        assert!(coin::balance<SupraCoin>(trustee_addr) == trustee_before + committed, 2801);
+        assert!(!tokens::has_pending_state(trustee_addr), 2802);
     }
 }

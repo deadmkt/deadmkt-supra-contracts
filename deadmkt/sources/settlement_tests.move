@@ -756,8 +756,31 @@ module deadmkt::settlement_tests {
         settlement::report_commit_violation(reporter, 1, 0, 0, hashes, sigs);
     }
 
+    /// The key1 commit-violation fixture: 4 hashes/sigs for batch_id=0,
+    /// pool_id=0 (> commits_per_batch=3). Shared by the H2 report-window
+    /// boundary tests.
+    fun fixture_commit_evidence(): (vector<vector<u8>>, vector<vector<u8>>) {
+        let hashes = vector::empty<vector<u8>>();
+        let sigs = vector::empty<vector<u8>>();
+        vector::push_back(&mut hashes, x"0101010101010101010101010101010101010101010101010101010101010101");
+        vector::push_back(&mut sigs,   x"dfb446ac2cef473730329fe0c4a3b060fdcf713a2a4dd454e9cc73029fc6f7d22469444d6daa57c45c62df3ef427c413c05cfd72e8173dab1fc597e6d0b9790e");
+        vector::push_back(&mut hashes, x"0202020202020202020202020202020202020202020202020202020202020202");
+        vector::push_back(&mut sigs,   x"301c0cf224b27be14d5e34fdbce84237b9b107307dacac17e6ac3ea2ff3161a6cd43dfcb17eb000f559b24e2e4f5fecd90955fe0b75d7a9be248234ebc509e0d");
+        vector::push_back(&mut hashes, x"0303030303030303030303030303030303030303030303030303030303030303");
+        vector::push_back(&mut sigs,   x"283b8a5150e0cc69e50445decd696ad9f48f56fb0b8a0758a203a92edae59a3e33e5b4e0b129606dcc1b96cbbb967d4b0dae289e719d4fba6f1ac5c46336440c");
+        vector::push_back(&mut hashes, x"0404040404040404040404040404040404040404040404040404040404040404");
+        vector::push_back(&mut sigs,   x"8e114ffd8ac07d7efc6ce3524c2655b4c49fc188705d1c5785000f402b18e2a33b9e759874393f4a2433277441236198455ebfb0415c06f7c1bf67ec87024d09");
+        (hashes, sigs)
+    }
+
+    // H2: the report-age bound now reads REPORT_WINDOW_BATCHES (the ONE
+    // constant shared with the exits quiet gate), no longer
+    // settlement_max_age. W3 partition, report side: at current ==
+    // batch_id + K the report is REJECTED... see the boundary-accept test
+    // below for the K case. exits_tests carries the matching burn-side pair
+    // (burn aborts at stamp + K, proceeds at stamp + K + 1).
     #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE, reporter = @0xFACE)]
-    #[expected_failure(abort_code = 196608, location = deadmkt::settlement)] // E_BATCH_TOO_OLD = 0, invalid_state
+    #[expected_failure(abort_code = 196645, location = deadmkt::settlement)] // E_REPORT_TOO_OLD = 37, invalid_state
     fun test_report_violation_stale_batch(
         framework: &signer, deployer: &signer,
         trustee: &signer, beneficiary_acct: &signer,
@@ -769,22 +792,47 @@ module deadmkt::settlement_tests {
         fund_supra(signer::address_of(reporter), 0);
         nft::mint_trustee_nft(trustee, pubkey1(), signer::address_of(trustee));
 
-        // Advance to batch 35 (700 blocks, bpb=20). settlement_max_age=30, so batch_id=0 is stale.
-        advance_blocks(framework, 701);
+        // Jump to batch K+1: evidence for batch_id=0 is one batch past the
+        // report window (INCLUSIVE-ABORT: at exactly K it is still accepted).
+        let report_window = pool_config::get_report_window_batches();
+        pool_config::set_batch_id_for_test(report_window + 1);
 
-        let hashes = vector::empty<vector<u8>>();
-        let sigs = vector::empty<vector<u8>>();
-        vector::push_back(&mut hashes, x"0101010101010101010101010101010101010101010101010101010101010101");
-        vector::push_back(&mut sigs,   x"dfb446ac2cef473730329fe0c4a3b060fdcf713a2a4dd454e9cc73029fc6f7d22469444d6daa57c45c62df3ef427c413c05cfd72e8173dab1fc597e6d0b9790e");
-        vector::push_back(&mut hashes, x"0202020202020202020202020202020202020202020202020202020202020202");
-        vector::push_back(&mut sigs,   x"301c0cf224b27be14d5e34fdbce84237b9b107307dacac17e6ac3ea2ff3161a6cd43dfcb17eb000f559b24e2e4f5fecd90955fe0b75d7a9be248234ebc509e0d");
-        vector::push_back(&mut hashes, x"0303030303030303030303030303030303030303030303030303030303030303");
-        vector::push_back(&mut sigs,   x"283b8a5150e0cc69e50445decd696ad9f48f56fb0b8a0758a203a92edae59a3e33e5b4e0b129606dcc1b96cbbb967d4b0dae289e719d4fba6f1ac5c46336440c");
-        vector::push_back(&mut hashes, x"0404040404040404040404040404040404040404040404040404040404040404");
-        vector::push_back(&mut sigs,   x"8e114ffd8ac07d7efc6ce3524c2655b4c49fc188705d1c5785000f402b18e2a33b9e759874393f4a2433277441236198455ebfb0415c06f7c1bf67ec87024d09");
-
-        // batch_id=0 but current_batch=35, max_age=30 -> 35-0=35 > 30
+        let (hashes, sigs) = fixture_commit_evidence();
         settlement::report_commit_violation(reporter, 1, 0, 0, hashes, sigs);
+    }
+
+    // H2 / W3 partition, report side at the boundary: at current == batch_id
+    // + K the report is still ACCEPTED (and, per the exits_tests pair, a
+    // burn by the accused at that same batch still aborts E_NOT_QUIET).
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, beneficiary_acct = @0xCAFE, reporter = @0xFACE)]
+    fun test_report_accepted_at_window_boundary(
+        framework: &signer, deployer: &signer,
+        trustee: &signer, beneficiary_acct: &signer,
+        reporter: &signer,
+    ) acquires TestMintCap {
+        setup_full(framework, deployer);
+        fund_supra(signer::address_of(trustee), DEFAULT_BOND);
+        fund_supra(signer::address_of(beneficiary_acct), 0);
+        fund_supra(signer::address_of(reporter), 0);
+        nft::mint_trustee_nft(trustee, pubkey1(), signer::address_of(trustee));
+
+        // Jump to batch exactly K: evidence for batch_id=0 is at the edge of
+        // the window and must still be accepted.
+        let report_window = pool_config::get_report_window_batches();
+        pool_config::set_batch_id_for_test(report_window);
+
+        let (hashes, sigs) = fixture_commit_evidence();
+        settlement::report_commit_violation(reporter, 1, 0, 0, hashes, sigs);
+
+        assert!(pool_config::is_blocked(1), 7100);
+    }
+
+    // H7 pinning test: the report-window constant's floor (0 < K). The cap
+    // half is calibrated at AOE5-M and pinned in the spec pass (H7).
+    #[test(framework = @0x1, deployer = @deadmkt)]
+    fun test_report_window_constant_pin(framework: &signer, deployer: &signer) {
+        setup_test(framework, deployer);
+        assert!(pool_config::get_report_window_batches() > 0, 7200);
     }
 
     // ================================================================
@@ -881,6 +929,16 @@ module deadmkt::settlement_tests {
         assert!(escrow::get_balance(seller_nft_id, base_addr) == 0, 8012);
         assert!(escrow::get_balance(buyer_nft_id, quote_addr) == 0, 8013);
         assert!(escrow::get_balance(seller_nft_id, quote_addr) == 5000000000000, 8014);
+
+        // H2: settle_match stamped the quiet clock for BOTH parties at the
+        // settle-time batch, so neither is quiet inside the K window.
+        let current_batch = pool_config::get_current_batch_id();
+        let (buyer_stamped, buyer_batch) = pool_config::get_last_settled_batch(buyer_nft_id);
+        let (seller_stamped, seller_batch) = pool_config::get_last_settled_batch(seller_nft_id);
+        assert!(buyer_stamped && buyer_batch == current_batch, 8015);
+        assert!(seller_stamped && seller_batch == current_batch, 8016);
+        assert!(!pool_config::is_quiet(buyer_nft_id), 8017);
+        assert!(!pool_config::is_quiet(seller_nft_id), 8018);
     }
 
     // Self-trade: buyer_nft_id == seller_nft_id

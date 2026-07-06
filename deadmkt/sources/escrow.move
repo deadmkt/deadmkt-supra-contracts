@@ -1100,6 +1100,37 @@ module deadmkt::escrow {
         check_active(trustee_addr)
     }
 
+    // H4: registered arm of exits::is_abandoned. TRUE once a REGISTERED
+    // trustee is past every self-recovery window -- i.e. strictly beyond the
+    // reactivate() acceptance window (reactivate allows now <= deadline +
+    // REACTIVATE_GRACE_SECS; abandoned requires now > it), so the recoverable
+    // and abandoned phases never overlap and never gap (INCLUSIVE-ABORT,
+    // standing rule 5). The wind-down arm has no reactivate() path at all,
+    // but third parties still wait the same grace beyond its deadline so a
+    // living trustee always has time to self-exit first.
+    #[view]
+    public fun is_past_recovery(nft_id: u64): bool acquires Escrow, WithdrawalConfig {
+        let trustee_addr = get_trustee_addr(nft_id);
+        if (!exists<Escrow>(trustee_addr) || !exists<WithdrawalConfig>(trustee_addr)) {
+            return false
+        };
+        let config = borrow_global<WithdrawalConfig>(trustee_addr);
+        let escrow = borrow_global<Escrow>(trustee_addr);
+        let now = timestamp::now_seconds();
+        let expiry_seconds = config.holding_period_days * SECONDS_PER_DAY;
+
+        // Inactivity arm: past the reactivate() grace window.
+        if (now > escrow.last_activity_at + expiry_seconds + REACTIVATE_GRACE_SECS) {
+            return true
+        };
+        // Wind-down arm: holding period started, elapsed, plus the same grace.
+        config.holding_period_started &&
+            now > config.holding_period_start_time + expiry_seconds + REACTIVATE_GRACE_SECS
+    }
+
+    #[view]
+    public fun get_reactivate_grace_secs(): u64 { REACTIVATE_GRACE_SECS }
+
     // Get last activity timestamp for an nft_id.
     #[view]
     public fun get_last_activity(nft_id: u64): u64 acquires Escrow {

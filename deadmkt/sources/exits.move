@@ -34,10 +34,25 @@
 ///                                               by the trustee per-call from
 ///                                               node config)
 ///
-/// Fallback (death-of-parent): once escrow::is_active(nft_id) == false (the
-/// trustee node was reaped), anyone may call burn_trustee_nft. In that path
-/// the caller-supplied recipient is IGNORED and the residual goes to the
+/// Fallback (death-of-parent): once is_abandoned(nft_id) is true (H2/H4: the
+/// trustee is past every self-recovery window -- inactivity + the reactivate
+/// grace for the registered, created_at + UNREGISTERED_GRACE for the never-
+/// registered), anyone may call burn_trustee_nft. In that path the
+/// caller-supplied recipient is IGNORED and the residual goes to the
 /// on-chain trustee address, so a random executor cannot redirect it.
+///
+/// H2 quiet-period gate: burn requires (not blocked OR enforcement active)
+/// AND no settlement participation within the last REPORT_WINDOW_BATCHES
+/// batches. This REPLACES R51 (the deregister cooldown): the burn delay now
+/// attaches to actual settlement activity, batch-denominated so burns
+/// survive total network death, and reads the SAME constant as report
+/// acceptance in settlement::report_commit_violation -- so there is no batch
+/// in which a report is still acceptable and the burn gate passes.
+///
+/// H4 resolve_inactive: permissionless dead-trustee cleanup (pending mint /
+/// dVRF trigger / expired locks) under the anti-theft rule -- all proceeds
+/// forced to the trustee address. Gated on the same is_abandoned predicate
+/// as the fallback burn: one threshold for ALL third-party intervention.
 ///
 /// Bootstrap lockout: every cohort gets a 24-hour window to reach N >= 5
 /// before any burns are allowed (cohort_started_at resets on N: 0 -> 1
@@ -65,17 +80,19 @@ module deadmkt::exits {
 
     // 1, 2, 3 retired (were E_NOT_BENEFICIARY / E_ALREADY_BURNING /
     // E_NOT_BURNING -- DMKT14 removed the request step + beneficiary).
+    // 6 retired (was E_BURN_COOLDOWN -- R51 deleted by H2; the quiet-period
+    //   gate E_NOT_QUIET is the burn-delay mechanism now).
+    // 9 retired (was E_PENDING_MINT_ACTIVE -- the pending-state trio now
+    //   aborts inside tokens::assert_no_pending_state with tokens' specific
+    //   codes: E_HAS_PENDING_MINT / E_IS_DVRF_TRIGGER / E_HAS_ACTIVE_LOCKS).
     const E_ALREADY_BURNED: u64 = 4;           // burn: registry.burned already contains nft_id
-    const E_NOT_TRUSTEE_OR_INACTIVE: u64 = 5;  // burn: caller not trustee and trustee still active
-    const E_BURN_COOLDOWN: u64 = 6;            // R51: cooldown not elapsed since deregistration
+    const E_NOT_TRUSTEE_OR_INACTIVE: u64 = 5;  // burn: caller not trustee and trustee not abandoned
     const E_BOOTSTRAP_LOCKOUT: u64 = 7;        // cohort < 5 NFTs and < 1 day old
     const E_NFT_NOT_FOUND: u64 = 8;
-    const E_PENDING_MINT_ACTIVE: u64 = 9;      // burn: trustee has unclaimed PendingMint
-                                               // (would orphan token-backing SUPRA in
-                                               // PendingMintEscrow). Trustee must wait for
-                                               // hold to expire and claim_mint first, or
-                                               // call cancel_pending_mint if still in the
-                                               // dVRF-pending window.
+    const E_NOT_QUIET: u64 = 10;               // H2: settled within the last REPORT_WINDOW_BATCHES
+    const E_BLOCKED_GRACE: u64 = 11;           // H2: blocked, enforcement grace still running
+    const E_NOT_ABANDONED: u64 = 12;           // H4: resolve_inactive target still recoverable
+    const E_NOTHING_TO_RESOLVE: u64 = 13;      // H4: resolve_inactive found no clearable state
 
     // ================================================================
     // Constants
@@ -87,6 +104,11 @@ module deadmkt::exits {
 
     /// Bootstrap lockout: grace window in seconds (24 hours).
     const BOOTSTRAP_GRACE_SECS: u64 = 86_400;
+
+    // H4: InactiveResolved.cleared_kind values.
+    const CLEARED_PENDING_MINT: u8 = 1;
+    const CLEARED_DVRF_TRIGGER: u8 = 2;
+    const CLEARED_EXPIRED_LOCKS: u8 = 3;
 
     // ================================================================
     // Events
@@ -106,6 +128,18 @@ module deadmkt::exits {
         is_fallback: bool,              // true if executed via is_active==false path
         is_last_nft: bool,              // true if N==1 carve-out fired
         nominal_refund: u64,            // what the time-decay formula would have paid (pre-cap)
+        timestamp: u64,
+    }
+
+    #[event]
+    /// H4: emitted once per cleared kind by resolve_inactive (R3: H8's
+    /// global known-event assertion requires every scenario to emit).
+    struct InactiveResolved has drop, store {
+        nft_id: u64,
+        trustee: address,               // the resolved (abandoned) trustee
+        cleared_kind: u8,               // 1=pending_mint, 2=dvrf_trigger, 3=expired_locks
+        amount_returned: u64,           // SUPRA refunded (kinds 1-2) or token units unlocked (kind 3)
+        caller: address,                // the janitor paying gas
         timestamp: u64,
     }
 
@@ -146,9 +180,13 @@ module deadmkt::exits {
         let is_fallback = if (caller_addr == trustee_addr) {
             false
         } else {
-            // Fallback path requires the trustee to have been reaped.
+            // Fallback path requires the trustee to be ABANDONED (H2/H4):
+            // past every self-recovery window, not merely is_active==false.
+            // One threshold for all third-party intervention -- the same
+            // predicate gates resolve_inactive -- so no griefing window
+            // exists inside the recovery grace or UNREGISTERED_GRACE.
             assert!(
-                !escrow::is_active(nft_id),
+                is_abandoned(nft_id),
                 error::permission_denied(E_NOT_TRUSTEE_OR_INACTIVE)
             );
             true
@@ -159,44 +197,58 @@ module deadmkt::exits {
         // trustee address so a random executor cannot redirect it.
         let payout = if (is_fallback) { trustee_addr } else { recipient };
 
-        // ---- 3b. Pending-mint guard (rev6) ----
+        // ---- 4. Quiet-period gate (H2 -- REPLACES R51) ----
         //
-        // If the trustee triggered a token mint but never claimed it, its
-        // SUPRA backing sits in tokens::PendingMintEscrow keyed to a
-        // PendingMint record at trustee_addr. destroy_pair would not touch
-        // that record, and a post-burn claim_mint would abort inside
-        // escrow::deposit (WithdrawalConfig torn down by deregister_for_exit,
-        // is_trustee returns false) -- stranding the SUPRA permanently.
-        //
-        // Block the exit until the trustee resolves the pending mint:
-        //   - if still in the dVRF-pending window: cancel_pending_mint
-        //   - if past hold: claim_mint
-        // Either path drains PendingMintEscrow cleanly.
-        assert!(
-            !tokens::has_pending_mint(trustee_addr),
-            error::invalid_state(E_PENDING_MINT_ACTIVE)
-        );
-
-        // ---- 4. R51 burn cooldown carry-forward ----
-
-        if (nft::was_deregistered(nft_id)) {
-            let dereg_time = nft::get_dereg_time(nft_id);
-            let (cooldown_secs, _admin) = nft::get_nft_config();
+        // Blocked term mirrors escrow R52: a blocked NFT is frozen during the
+        // enforcement grace window (reporters' in-flight evidence window) but
+        // exitable once enforcement is active. NEVER a flat !is_blocked --
+        // post-keyburn unblock_nft is dead, so a permanent block would be a
+        // permanently unburnable NFT, an unpayable sponsor refund, and a
+        // permanent diluter of every treasury/N share. Enforcement activation
+        // is purely batch-derived (verified 2026-07-06: pool_config reads the
+        // stored enforcement_at_batch against the live batch id -- no action
+        // or signer required), so this gate opens by itself post-keyburn (W1).
+        if (pool_config::is_blocked(nft_id)) {
             assert!(
-                now >= dereg_time + cooldown_secs,
-                error::permission_denied(E_BURN_COOLDOWN)
+                pool_config::is_enforcement_active(nft_id),
+                error::permission_denied(E_BLOCKED_GRACE)
             );
         };
 
-        // ---- 5. Token sweep (drains escrow, sends SUPRA to the payout) ----
+        // Quiet clock: no settlement participation within the last
+        // REPORT_WINDOW_BATCHES batches -- the SAME constant that bounds
+        // report acceptance in settlement::report_commit_violation, so a
+        // member cannot burn while a violation report against them is still
+        // acceptable (H7 lemma c). Batch-denominated: burns survive total
+        // network death. An absent stamp reads quiet (never-settled member
+        // may burn -- W2). Heartbeats/deposits/claims do NOT touch the stamp:
+        // staying alive while quiet-clocking toward exit is intended.
+        assert!(
+            pool_config::is_quiet(nft_id),
+            error::invalid_state(E_NOT_QUIET)
+        );
+
+        // ---- 5. Pending-state gate (H4 -- the safe_deregister trio) ----
+        //
+        // One shared gate: no unclaimed PendingMint (its SUPRA backing sits
+        // in PendingMintEscrow and would strand -- rev6), not the global dVRF
+        // trigger (burning would strand the 6-in-7 roll outcome), no
+        // unclaimed locks (H5 drains expired entries into the conversion; a
+        // live lock is waited out -- F4). A LIVING trustee resolves these
+        // via claim_mint / cancel_pending_mint (dVRF trigger only) /
+        // unlock_to_escrow; for the DEAD, resolve_inactive clears them
+        // permissionlessly.
+        tokens::assert_no_pending_state(trustee_addr);
+
+        // ---- 6. Token sweep (drains escrow, sends SUPRA to the payout) ----
 
         let supra_to_recipient = tokens::burn_to_supra_for_exit(nft_id, payout);
 
-        // ---- 6. Escrow deregister (single decrement site for live_nft_count) ----
+        // ---- 7. Escrow deregister (single decrement site for live_nft_count) ----
 
         escrow::deregister_for_exit(nft_id);
 
-        // ---- 7. Compute refund ----
+        // ---- 8. Compute refund ----
         // Snapshot AFTER deregister so N reflects the -1.
 
         let treasury_addr = ops_treasury::get_ops_treasury_address();
@@ -225,16 +277,21 @@ module deadmkt::exits {
             if (nominal < pro_rata) { nominal } else { pro_rata }
         };
 
-        // ---- 8. Pay the refund ----
+        // ---- 9. Pay the refund ----
 
         let sponsor_addr = nft::get_sponsor(nft_id);
         ops_treasury::process_burn_refund(sponsor_addr, refund);
 
-        // ---- 9. Destroy the NFT + mark burned ----
+        // ---- 10. Destroy the NFT + mark burned + tear down mint state ----
 
         nft::destroy_trustee_nft(nft_id);
 
-        // ---- 10. Emit event ----
+        // H4: destroy NftMintState so no resource remains that enables
+        // burned-address dVRF interactions. Side effect ACCEPTED (F7 relief
+        // valve): a re-mint at this address reads as a first mint again.
+        tokens::destroy_mint_state_for_exit(trustee_addr);
+
+        // ---- 11. Emit event ----
 
         let treasury_after = coin::balance<SupraCoin>(treasury_addr);
         event::emit(BurnExecuted {
@@ -252,6 +309,118 @@ module deadmkt::exits {
             nominal_refund: nominal,
             timestamp: now,
         });
+    }
+
+    // ================================================================
+    // H4: is_abandoned -- ONE threshold for ALL third-party intervention
+    // ================================================================
+
+    /// Phase-complete abandonment predicate. Gates BOTH the fallback burn
+    /// (burn_trustee_nft with caller != trustee) and resolve_inactive, so no
+    /// griefing window exists inside any recovery grace:
+    ///   - Registered phase: past the inactivity/wind-down deadline PLUS
+    ///     REACTIVATE_GRACE_SECS (strict complement of escrow::reactivate's
+    ///     acceptance window -- see escrow::is_past_recovery).
+    ///   - Pre-registration phase (minted, never registered -- no
+    ///     WithdrawalConfig exists): now > created_at + UNREGISTERED_GRACE.
+    ///     created_at is the one timestamp every trustee has from second
+    ///     zero. Fresh unregistered mints are NOT judgeable inside the
+    ///     grace (closes the F8 hostile-burn front-run / join-griefing).
+    ///     A deregistered-not-burned ghost also lands here: its created_at
+    ///     is long past, so it is judgeable immediately -- same as under
+    ///     the pre-H2 is_active fallback gate.
+    ///   - Burned: never abandoned (nothing left to judge).
+    #[view]
+    public fun is_abandoned(nft_id: u64): bool {
+        if (nft::is_burned(nft_id)) {
+            return false
+        };
+        let trustee_addr = nft::get_trustee_address(nft_id);
+        if (escrow::is_registered(trustee_addr)) {
+            escrow::is_past_recovery(nft_id)
+        } else {
+            let now = timestamp::now_seconds();
+            now > nft::get_mint_timestamp(nft_id) + nft::get_unregistered_grace_secs()
+        }
+    }
+
+    // ================================================================
+    // H4: resolve_inactive -- permissionless dead-trustee resolution
+    // ================================================================
+
+    /// Clear whichever pending token-layer state an ABANDONED trustee holds,
+    /// under the anti-theft rule (all proceeds forced to the trustee
+    /// address; the caller is a janitor paying gas, nothing more):
+    ///   - personal PendingMint: SUPRA backing refunded trustee-ward
+    ///   - global dVRF trigger: unwound (post-timeout), SUPRA refunded
+    ///   - EXPIRED unclaimed locks: unlocked into the trustee's escrow,
+    ///     where the burn conversion picks them up (H5). UNEXPIRED locks
+    ///     are waited out -- a lock is a public market supply signal and is
+    ///     never broken, not even for the dead (F4).
+    /// After a full resolve, tokens::has_pending_state(trustee) is false
+    /// (H7 lemma b) and the fallback burn can proceed.
+    ///
+    /// Calling this on an address with NOTHING to resolve aborts with
+    /// E_NOTHING_TO_RESOLVE -- totality over the empty cell, never a silent
+    /// success (W5). An address whose only pending state is an unexpired
+    /// lock also aborts with E_NOTHING_TO_RESOLVE: there is nothing
+    /// resolvable YET; retry after the lock expires.
+    public entry fun resolve_inactive(caller: &signer, nft_id: u64) {
+        let caller_addr = signer::address_of(caller);
+        let now = timestamp::now_seconds();
+
+        assert!(
+            !nft::is_burned(nft_id),
+            error::invalid_state(E_ALREADY_BURNED)
+        );
+        assert!(
+            is_abandoned(nft_id),
+            error::permission_denied(E_NOT_ABANDONED)
+        );
+
+        let trustee_addr = nft::get_trustee_address(nft_id);
+        let cleared_any = false;
+
+        if (tokens::has_pending_mint(trustee_addr)) {
+            let amount = tokens::refund_pending_mint_for_resolve(trustee_addr);
+            event::emit(InactiveResolved {
+                nft_id,
+                trustee: trustee_addr,
+                cleared_kind: CLEARED_PENDING_MINT,
+                amount_returned: amount,
+                caller: caller_addr,
+                timestamp: now,
+            });
+            cleared_any = true;
+        };
+
+        if (tokens::is_dvrf_trigger(trustee_addr)) {
+            let amount = tokens::cancel_dvrf_trigger_for_resolve(trustee_addr);
+            event::emit(InactiveResolved {
+                nft_id,
+                trustee: trustee_addr,
+                cleared_kind: CLEARED_DVRF_TRIGGER,
+                amount_returned: amount,
+                caller: caller_addr,
+                timestamp: now,
+            });
+            cleared_any = true;
+        };
+
+        if (tokens::has_expired_unclaimed_locks(trustee_addr)) {
+            let amount = tokens::unlock_expired_for_resolve(trustee_addr);
+            event::emit(InactiveResolved {
+                nft_id,
+                trustee: trustee_addr,
+                cleared_kind: CLEARED_EXPIRED_LOCKS,
+                amount_returned: amount,
+                caller: caller_addr,
+                timestamp: now,
+            });
+            cleared_any = true;
+        };
+
+        assert!(cleared_any, error::invalid_state(E_NOTHING_TO_RESOLVE));
     }
 
     // ================================================================

@@ -70,6 +70,17 @@ module deadmkt::nft {
     /// Ed25519 public key length
     const ED25519_PUBKEY_LENGTH: u64 = 32;
 
+    /// H4: pre-registration judgeability window (seconds from created_at).
+    /// A minted-but-never-registered trustee cannot be third-party-resolved
+    /// or fallback-burned until this grace has passed -- closes the
+    /// join-griefing hole (is_active is false pre-registration, which under
+    /// the old fallback gate made fresh mints instantly burnable by anyone).
+    /// Floor: > 0 AND >= MintConfig.first_mint_hold_secs, so a living trustee
+    /// can always claim their first mint before becoming judgeable; the
+    /// relational half is asserted in tokens::update_mint_config + init (H6).
+    /// No update path -- floor lives as an H7 spec pin + pinning unit test.
+    const UNREGISTERED_GRACE_SECS: u64 = 2_592_000; // 30 days
+
     // ================================================================
     // Resources -- module level (stored at @deadmkt)
     // ================================================================
@@ -520,6 +531,10 @@ module deadmkt::nft {
     public fun get_cohort_started_at(): u64 acquires NFTRegistry {
         borrow_global<NFTRegistry>(@deadmkt).cohort_started_at
     }
+
+    // H4: pre-registration judgeability window (see UNREGISTERED_GRACE_SECS).
+    #[view]
+    public fun get_unregistered_grace_secs(): u64 { UNREGISTERED_GRACE_SECS }
 
     // ================================================================
     // Test helpers

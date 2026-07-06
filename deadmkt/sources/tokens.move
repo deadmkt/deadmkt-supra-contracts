@@ -283,9 +283,17 @@ module deadmkt::tokens {
     struct MintRefunded has drop, store {
         refund_address: address,
         supra_amount: u64,
-        reason: u8, // 0 = roll_7, 1 = dvrf_timeout_by_trigger, 2 = dvrf_expired_permissionless
+        // 0 = roll_7, 1 = dvrf_timeout_by_trigger, 2 = dvrf_expired_permissionless,
+        // 3 = resolve_inactive (H4: personal pending mint refunded to the trustee)
+        reason: u8,
         timestamp: u64,
     }
+
+    // MintRefunded reason values (see field comment above).
+    const REFUND_REASON_ROLL_7: u8 = 0;
+    const REFUND_REASON_DVRF_TIMEOUT_BY_TRIGGER: u8 = 1;
+    const REFUND_REASON_DVRF_EXPIRED_PERMISSIONLESS: u8 = 2;
+    const REFUND_REASON_RESOLVE_INACTIVE: u8 = 3;
 
     #[event]
     struct MintClaimed has drop, store {
@@ -959,16 +967,34 @@ module deadmkt::tokens {
         caller: &signer,
     ) acquires GlobalMintState, PendingMintEscrow, MintConfig {
         let caller_addr = signer::address_of(caller);
-        let gs = borrow_global_mut<GlobalMintState>(@deadmkt);
+        {
+            let gs = borrow_global<GlobalMintState>(@deadmkt);
+            assert!(gs.state == STATE_DVRF_PENDING,
+                error::invalid_state(E_NOT_DVRF_PENDING));
+            assert!(gs.pending_trigger_address == caller_addr,
+                error::permission_denied(E_NOT_TRIGGER_MINTER));
+        };
+        unwind_dvrf_trigger(REFUND_REASON_DVRF_TIMEOUT_BY_TRIGGER);
+    }
 
+    /// Shared dVRF-trigger unwind: timeout check, refund the committed SUPRA
+    /// to the trigger trustee (never the caller), reset global state to
+    /// AWAITING_TRIGGER. Used by cancel_pending_mint, cancel_expired_dvrf and
+    /// the H4 resolve path. Returns (trigger_addr, refunded_amount).
+    fun unwind_dvrf_trigger(reason: u8): (address, u64)
+        acquires GlobalMintState, PendingMintEscrow, MintConfig
+    {
+        let gs = borrow_global_mut<GlobalMintState>(@deadmkt);
         assert!(gs.state == STATE_DVRF_PENDING,
             error::invalid_state(E_NOT_DVRF_PENDING));
-        assert!(gs.pending_trigger_address == caller_addr,
-            error::permission_denied(E_NOT_TRIGGER_MINTER));
+
+        // Never break an in-flight dVRF request -- the timeout proves the
+        // callback failed. All callers inherit this bound.
         let mint_config = borrow_global<MintConfig>(@deadmkt);
         assert!(block::get_current_block_height() >= gs.pending_since + mint_config.dvrf_timeout_blocks,
             error::invalid_state(E_TIMEOUT_NOT_REACHED));
 
+        let trigger_addr = gs.pending_trigger_address;
         let trigger_supra = gs.pending_trigger_supra;
         let now = timestamp::now_seconds();
 
@@ -979,7 +1005,7 @@ module deadmkt::tokens {
         );
         let escrow_signer =
             account::create_signer_with_capability(&pending_escrow.signer_cap);
-        coin::transfer<SupraCoin>(&escrow_signer, caller_addr, trigger_supra);
+        coin::transfer<SupraCoin>(&escrow_signer, trigger_addr, trigger_supra);
 
         gs.state = STATE_AWAITING_TRIGGER;
         gs.pending_trigger_address = @0x0;
@@ -989,11 +1015,13 @@ module deadmkt::tokens {
         gs.pending_trigger_t = 0;
 
         event::emit(MintRefunded {
-            refund_address: caller_addr,
+            refund_address: trigger_addr,
             supra_amount: trigger_supra,
-            reason: 1,
+            reason,
             timestamp: now,
         });
+
+        (trigger_addr, trigger_supra)
     }
 
     // ================================================================
@@ -1022,43 +1050,132 @@ module deadmkt::tokens {
     public entry fun cancel_expired_dvrf(
         _caller: &signer,
     ) acquires GlobalMintState, PendingMintEscrow, MintConfig {
-        let gs = borrow_global_mut<GlobalMintState>(@deadmkt);
+        unwind_dvrf_trigger(REFUND_REASON_DVRF_EXPIRED_PERMISSIONLESS);
+    }
 
-        assert!(gs.state == STATE_DVRF_PENDING,
-            error::invalid_state(E_NOT_DVRF_PENDING));
+    // ================================================================
+    // H4: resolve helpers -- friend fns for exits::resolve_inactive
+    //
+    // Permissionless dead-trustee cleanup under the anti-theft rule: every
+    // refund is forced to the trustee address, never the caller. The exits
+    // orchestrator gates all of these on is_abandoned(nft_id).
+    // ================================================================
 
-        let mint_config = borrow_global<MintConfig>(@deadmkt);
-        assert!(block::get_current_block_height() >= gs.pending_since + mint_config.dvrf_timeout_blocks,
-            error::invalid_state(E_TIMEOUT_NOT_REACHED));
+    /// Clear an abandoned trustee's personal PendingMint and refund its
+    /// SUPRA backing from PendingMintEscrow to the TRUSTEE wallet (the
+    /// claim-style resolution needs the trustee's signer for escrow::deposit,
+    /// so refund is the only total path for the dead). Returns the amount.
+    public(friend) fun refund_pending_mint_for_resolve(trustee_addr: address): u64
+        acquires NftMintState, PendingMintEscrow
+    {
+        assert!(exists<NftMintState>(trustee_addr),
+            error::not_found(E_NO_MINT_STATE));
+        let nft_state = borrow_global_mut<NftMintState>(trustee_addr);
+        assert!(option::is_some(&nft_state.pending_mint),
+            error::not_found(E_NO_PENDING_MINT));
+        let pending = option::extract(&mut nft_state.pending_mint);
 
-        let trigger_addr = gs.pending_trigger_address;
-        let trigger_supra = gs.pending_trigger_supra;
-        let now = timestamp::now_seconds();
-
-        // Refund SUPRA to original trigger trustee (not caller)
         let pending_escrow = borrow_global<PendingMintEscrow>(@deadmkt);
         assert!(
-            coin::balance<SupraCoin>(pending_escrow.addr) >= trigger_supra,
+            coin::balance<SupraCoin>(pending_escrow.addr) >= pending.supra_cost,
             error::invalid_state(E_INSUFFICIENT_PENDING_ESCROW)
         );
         let escrow_signer =
             account::create_signer_with_capability(&pending_escrow.signer_cap);
-        coin::transfer<SupraCoin>(&escrow_signer, trigger_addr, trigger_supra);
-
-        // Reset global state so minting resumes for everyone
-        gs.state = STATE_AWAITING_TRIGGER;
-        gs.pending_trigger_address = @0x0;
-        gs.pending_trigger_supra = 0;
-        gs.pending_trigger_m = 0;
-        gs.pending_trigger_k = 0;
-        gs.pending_trigger_t = 0;
+        coin::transfer<SupraCoin>(&escrow_signer, trustee_addr, pending.supra_cost);
 
         event::emit(MintRefunded {
-            refund_address: trigger_addr,
-            supra_amount: trigger_supra,
-            reason: 2,
-            timestamp: now,
+            refund_address: trustee_addr,
+            supra_amount: pending.supra_cost,
+            reason: REFUND_REASON_RESOLVE_INACTIVE,
+            timestamp: timestamp::now_seconds(),
         });
+
+        pending.supra_cost
+    }
+
+    /// Clear the global dVRF trigger held by an abandoned trustee. Same
+    /// timeout bound + trustee-refund semantics as cancel_expired_dvrf;
+    /// additionally asserts the trigger IS the address being resolved.
+    /// Returns the refunded amount.
+    public(friend) fun cancel_dvrf_trigger_for_resolve(trustee_addr: address): u64
+        acquires GlobalMintState, PendingMintEscrow, MintConfig
+    {
+        {
+            let gs = borrow_global<GlobalMintState>(@deadmkt);
+            assert!(gs.state == STATE_DVRF_PENDING,
+                error::invalid_state(E_NOT_DVRF_PENDING));
+            assert!(gs.pending_trigger_address == trustee_addr,
+                error::permission_denied(E_NOT_TRIGGER_MINTER));
+        };
+        let (_, amount) = unwind_dvrf_trigger(REFUND_REASON_DVRF_EXPIRED_PERMISSIONLESS);
+        amount
+    }
+
+    /// Unlock every EXPIRED-but-unclaimed lock of an abandoned trustee back
+    /// into their escrow (the dead-trustee half of unlock_to_escrow, no
+    /// signer). UNEXPIRED locks are deliberately left alone -- the F4
+    /// wait-out: a lock is a public market supply signal and is never broken,
+    /// not even for the dead. Returns the total token units unlocked.
+    public(friend) fun unlock_expired_for_resolve(trustee_addr: address): u64
+        acquires TokenVault, TokenCaps, LockVault
+    {
+        assert!(exists<TokenVault>(trustee_addr), error::not_found(E_NO_VAULT));
+        let now = timestamp::now_seconds();
+        let total_unlocked = 0;
+
+        let token_vault = borrow_global_mut<TokenVault>(trustee_addr);
+        let len = vector::length(&token_vault.locks);
+        let i = 0;
+        while (i < len) {
+            let lock = vector::borrow_mut(&mut token_vault.locks, i);
+            // Same expiry comparator as unlock_to_escrow (claimable AT the
+            // boundary instant) -- the two paths must agree on "expired".
+            if (!lock.claimed && now >= lock.minimum_unlock_at) {
+                let symbol = lock.symbol;
+                let amount = lock.amount;
+                lock.claimed = true;
+
+                let caps = borrow_global<TokenCaps>(@deadmkt);
+                let lock_vault = borrow_global<LockVault>(@deadmkt);
+                let meta_addr = if (symbol == SYMBOL_EMM) { caps.emm_metadata_addr }
+                    else if (symbol == SYMBOL_KAY) { caps.kay_metadata_addr }
+                    else { caps.tee_metadata_addr };
+                let meta_obj = object::address_to_object<Metadata>(meta_addr);
+                let vault_signer = account::create_signer_with_capability(&lock_vault.signer_cap);
+                let fa = primary_fungible_store::withdraw(&vault_signer, meta_obj, amount);
+
+                escrow::credit_escrow(trustee_addr, meta_addr, fa);
+
+                event::emit(TokenUnlocked {
+                    trustee_address: trustee_addr,
+                    symbol, amount,
+                    timestamp: now,
+                });
+
+                total_unlocked = total_unlocked + amount;
+            };
+            i = i + 1;
+        };
+
+        total_unlocked
+    }
+
+    /// H4: destroy the per-member mint-state resource at terminal burn.
+    /// Removes the resource that would otherwise enable burned-address dVRF
+    /// interactions (process_roll aborts E_NO_MINT_STATE on the destroyed
+    /// address). Side effect ACCEPTED (F7 relief valve): a re-mint at the
+    /// same address reads as a first mint again and skips dVRF.
+    public(friend) fun destroy_mint_state_for_exit(trustee_addr: address)
+        acquires NftMintState
+    {
+        if (exists<NftMintState>(trustee_addr)) {
+            let NftMintState { first_mint_completed: _, pending_mint } =
+                move_from<NftMintState>(trustee_addr);
+            // The burn gate (assert_no_pending_state) runs before this.
+            assert!(option::is_none(&pending_mint),
+                error::invalid_state(E_HAS_PENDING_MINT));
+        };
     }
 
     // ================================================================
@@ -1631,20 +1748,44 @@ module deadmkt::tokens {
     ) acquires NftMintState, GlobalMintState, TokenVault {
         let trustee_addr = nft::get_trustee_address(nft_id);
 
-        // Guard 1: no unclaimed pending mint
-        assert!(!has_pending_mint(trustee_addr),
-            error::invalid_state(E_HAS_PENDING_MINT));
-
-        // Guard 2: not the DVRF trigger minter
-        assert!(!is_dvrf_trigger(trustee_addr),
-            error::invalid_state(E_IS_DVRF_TRIGGER));
-
-        // Guard 3: no active locks in vault
-        assert!(!has_active_locks(trustee_addr),
-            error::invalid_state(E_HAS_ACTIVE_LOCKS));
+        // H4: the shared pending-state trio (same gate as burn_trustee_nft).
+        assert_no_pending_state(trustee_addr);
 
         // All clear -- delegate to escrow
         escrow::deregister_trader(caller, nft_id);
+    }
+
+    // ================================================================
+    // H4: shared pending-state predicate
+    //
+    // ONE definition of "this member has unfinished token-layer state" --
+    // pending mint, global dVRF trigger, or unclaimed locks (the exact
+    // safe_deregister trio). Consumed by BOTH safe_deregister and
+    // exits::burn_trustee_nft so the two paths cannot drift.
+    // H7 lemma (b): after exits::resolve_inactive, has_pending_state is
+    // false (modulo UNEXPIRED locks, which resolve waits out by design).
+    // ================================================================
+
+    #[view]
+    public fun has_pending_state(addr: address): bool
+        acquires NftMintState, GlobalMintState, TokenVault
+    {
+        has_pending_mint(addr) || is_dvrf_trigger(addr) || has_active_locks(addr)
+    }
+
+    /// Assert-flavored variant preserving the three distinct error codes.
+    /// Guard 1: no unclaimed pending mint (E_HAS_PENDING_MINT).
+    /// Guard 2: not the dVRF trigger minter (E_IS_DVRF_TRIGGER).
+    /// Guard 3: no unclaimed locks in vault (E_HAS_ACTIVE_LOCKS).
+    public fun assert_no_pending_state(addr: address)
+        acquires NftMintState, GlobalMintState, TokenVault
+    {
+        assert!(!has_pending_mint(addr),
+            error::invalid_state(E_HAS_PENDING_MINT));
+        assert!(!is_dvrf_trigger(addr),
+            error::invalid_state(E_IS_DVRF_TRIGGER));
+        assert!(!has_active_locks(addr),
+            error::invalid_state(E_HAS_ACTIVE_LOCKS));
     }
 
     // ================================================================
@@ -1779,6 +1920,28 @@ module deadmkt::tokens {
         false
     }
 
+    /// H4: true if the address has any unclaimed lock whose expiry has
+    /// passed (same comparator as unlock_to_escrow: claimable AT the
+    /// boundary). These are the locks resolve_inactive may clear; unexpired
+    /// locks are waited out.
+    public fun has_expired_unclaimed_locks(addr: address): bool acquires TokenVault {
+        if (!exists<TokenVault>(addr)) {
+            return false
+        };
+        let now = timestamp::now_seconds();
+        let vault = borrow_global<TokenVault>(addr);
+        let i = 0;
+        let len = vector::length(&vault.locks);
+        while (i < len) {
+            let lock = vector::borrow(&vault.locks, i);
+            if (!lock.claimed && now >= lock.minimum_unlock_at) {
+                return true
+            };
+            i = i + 1;
+        };
+        false
+    }
+
     // ================================================================
     // Test-only functions
     // ================================================================
@@ -1829,5 +1992,34 @@ module deadmkt::tokens {
             let st = borrow_global_mut<NftMintState>(addr);
             st.pending_mint = option::none();
         };
+    }
+
+    // Test helper: the PendingMintEscrow resource-account address, so H4
+    // resolve tests can fund it to back a poked PendingMint.
+    #[test_only]
+    public fun get_pending_escrow_addr(): address acquires PendingMintEscrow {
+        borrow_global<PendingMintEscrow>(@deadmkt).addr
+    }
+
+    // Test helper: stage the address as the global dVRF trigger (H4 tests:
+    // burn-while-trigger aborts; resolve_inactive clears the trigger).
+    // pending_since is set to the CURRENT block, so tests exercise the
+    // timeout bound by advancing blocks (or lowering dvrf_timeout_blocks).
+    #[test_only]
+    public fun set_dvrf_trigger_for_test(addr: address, supra_committed: u64)
+        acquires GlobalMintState
+    {
+        let gs = borrow_global_mut<GlobalMintState>(@deadmkt);
+        gs.state = STATE_DVRF_PENDING;
+        gs.pending_trigger_address = addr;
+        gs.pending_trigger_supra = supra_committed;
+        gs.pending_since = block::get_current_block_height();
+    }
+
+    // Test helper: does an NftMintState resource exist at addr (H4: asserts
+    // destroy_mint_state_for_exit actually removed it).
+    #[test_only]
+    public fun mint_state_exists_for_test(addr: address): bool {
+        exists<NftMintState>(addr)
     }
 }

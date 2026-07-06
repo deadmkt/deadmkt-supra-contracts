@@ -75,6 +75,7 @@ module deadmkt::settlement {
     const E_DUPLICATE_HASH: u64 = 34;
     const E_INVALID_COMMIT_SIG: u64 = 35;
     const E_NOT_BLOCKED: u64 = 36;
+    const E_REPORT_TOO_OLD: u64 = 37;  // H2: reported batch outside REPORT_WINDOW_BATCHES
 
     /// Side constants
     const SIDE_SELL: u8 = 0;
@@ -580,6 +581,14 @@ module deadmkt::settlement {
         // active traders. Explicit heartbeat only needed during idle periods.
         pool_config::record_heartbeat(buyer_nft_id);
         pool_config::record_heartbeat(seller_nft_id);
+
+        // H2: stamp the quiet clock for BOTH parties. Settlement is the ONLY
+        // writer of this stamp -- a member starts their exit clock by ceasing
+        // to sign (commitments past settlement_max_age can no longer be
+        // settled against them), then waits REPORT_WINDOW_BATCHES quiet
+        // batches before burn_trustee_nft passes.
+        pool_config::record_settlement_stamp(buyer_nft_id);
+        pool_config::record_settlement_stamp(seller_nft_id);
     }
 
     // ================================================================
@@ -773,11 +782,20 @@ module deadmkt::settlement {
         let commits_per_batch = pool_config::get_commits_per_batch();
         assert!(hash_count > commits_per_batch, error::invalid_argument(E_INSUFFICIENT_EVIDENCE));
 
-        // STEP 3: STALENESS -- batch must be recent
+        // STEP 3: REPORT WINDOW (H2) -- the reported batch must be within
+        // REPORT_WINDOW_BATCHES of the current batch. This bound and the
+        // exits.move burn quiet gate read the ONE pool_config constant, which
+        // is what makes the report/burn PARTITION hold (H7 lemma c): a report
+        // is acceptable exactly while the accused could not yet have passed
+        // the quiet gate. INCLUSIVE-ABORT pairing: at current == batch_id + K
+        // the report is still ACCEPTED (and the burn still aborts); at K + 1
+        // the report is rejected (and the burn proceeds).
+        // (Pre-H2 this read settlement_max_age; that param remains the
+        // settle_match staleness bound only -- see STEP 0 of settle_match.)
         let current_batch = pool_config::get_current_batch_id();
-        let max_age = pool_config::get_settlement_max_age();
-        assert!(current_batch >= batch_id, error::invalid_state(E_BATCH_TOO_OLD));
-        assert!(current_batch - batch_id <= max_age, error::invalid_state(E_BATCH_TOO_OLD));
+        let report_window = pool_config::get_report_window_batches();
+        assert!(current_batch >= batch_id, error::invalid_state(E_REPORT_TOO_OLD));
+        assert!(current_batch - batch_id <= report_window, error::invalid_state(E_REPORT_TOO_OLD));
 
         // STEP 4: FORMAT VALIDATION (R52)
         let i = 0;
