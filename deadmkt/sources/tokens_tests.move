@@ -2415,6 +2415,32 @@ module deadmkt::tokens_tests {
     }
 
     // ================================================================
+    // H6: tokens-side floors
+    // ================================================================
+
+    // max_lock_duration above the Exit-guarantee hard cap is rejected.
+    #[test(framework = @0x1, deployer = @deadmkt)]
+    #[expected_failure(abort_code = 0x10023, location = deadmkt::tokens)] // E_LOCK_CAP_EXCEEDED=35
+    fun test_h6_lock_duration_over_cap_rejected(framework: &signer, deployer: &signer) {
+        setup_full(framework, deployer);
+        // Cap is 180 days (placeholder pending AOE6 calibration).
+        tokens::update_lock_config(deployer, 3600, 181 * SECONDS_PER_DAY);
+    }
+
+    // first_mint_hold > UNREGISTERED_GRACE is rejected (cross-module
+    // relational floor: a living trustee can always claim before becoming
+    // judgeable by third parties).
+    #[test(framework = @0x1, deployer = @deadmkt)]
+    #[expected_failure(abort_code = 0x10024, location = deadmkt::tokens)] // E_HOLD_EXCEEDS_UNREGISTERED_GRACE=36
+    fun test_h6_first_mint_hold_over_unregistered_grace_rejected(
+        framework: &signer, deployer: &signer,
+    ) {
+        setup_full(framework, deployer);
+        let over = nft::get_unregistered_grace_secs() + 1;
+        tokens::update_mint_config(deployer, over, 100, 518400, 10800, false);
+    }
+
+    // ================================================================
     // T-TK-H5a: imbalanced-remainder burn converts EVERYTHING at the peg --
     // nothing stranded, exact conservation, terminal resources destroyed
     // (H7 lemma e)

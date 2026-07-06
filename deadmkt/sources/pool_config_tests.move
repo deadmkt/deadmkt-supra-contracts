@@ -1195,4 +1195,36 @@ module deadmkt::pool_config_tests {
         assert!(pool_config::is_admin_burned(), 5101);
         pool_config::update_min_trade_quantity(deployer, 1000);
     }
+
+    // ================================================================
+    // H6: settlement_max_age Exit-guarantee cap (S1)
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt)]
+    #[expected_failure(abort_code = 0x10018, location = deadmkt::pool_config)] // E_SETTLEMENT_AGE_TOO_HIGH=24
+    fun test_h6_settlement_max_age_over_cap_rejected(
+        framework: &signer, deployer: &signer,
+    ) {
+        setup_test(framework, deployer);
+        advance_blocks(framework, 50);
+        let effective = pool_config::get_current_batch_id() + 2;
+        let over_cap = pool_config::get_settlement_max_age_cap() + 1;
+        pool_config::queue_param_update(
+            deployer, 12, 5, 3, 2, 2, 3,
+            over_cap,        // settlement_max_age above the hard cap
+            over_cap,        // rushed_grace (R54 satisfied so the cap fires)
+            effective,
+        );
+    }
+
+    // H6/H7 pinning: init defaults satisfy floor AND cap.
+    #[test(framework = @0x1, deployer = @deadmkt)]
+    fun test_h6_settlement_max_age_default_within_bounds(
+        framework: &signer, deployer: &signer,
+    ) {
+        setup_test(framework, deployer);
+        let v = pool_config::get_settlement_max_age();
+        assert!(v >= 10 && v <= pool_config::get_settlement_max_age_cap(), 5200);
+        assert!(pool_config::get_report_window_batches() > 0, 5201);
+    }
 }

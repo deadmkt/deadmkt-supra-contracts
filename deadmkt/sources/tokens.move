@@ -122,9 +122,17 @@ module deadmkt::tokens {
     const E_DUST_TOO_LARGE: u64 = 32;
     const E_SELF_DONATE: u64 = 33;
     const E_SUPRA_OVERFLOW: u64 = 34;  // H5/F6: exit-path conversion exceeds u64 SUPRA
+    const E_LOCK_CAP_EXCEEDED: u64 = 35;   // H6: max_lock_duration above the hard cap
+    const E_HOLD_EXCEEDS_UNREGISTERED_GRACE: u64 = 36; // H6: first_mint_hold > UNREGISTERED_GRACE
 
     // F6/H7 lemma f: u64 ceiling for exit-path u128 intermediates.
     const U64_MAX_U128: u128 = 18446744073709551615;
+
+    /// H6: hard cap on max_lock_duration_secs -- an EXIT-GUARANTEE parameter
+    /// (H4/F4): it bounds the worst-case self-imposed exit delay and janitor
+    /// latency, because the burn path WAITS OUT unexpired locks rather than
+    /// breaking them. PLACEHOLDER 180 days pending user calibration at AOE6.
+    const MAX_LOCK_DURATION_CAP_SECS: u64 = 15_552_000;
 
     // ================================================================
     // Resources
@@ -497,13 +505,18 @@ module deadmkt::tokens {
             circulating_t: 0,
         });
 
-        // LockConfig defaults
+        // LockConfig defaults. H6: floors fire at BOTH init and update.
+        assert!(2592000 <= MAX_LOCK_DURATION_CAP_SECS,
+            error::invalid_argument(E_LOCK_CAP_EXCEEDED));
         move_to(deployer, LockConfig {
             min_lock_duration_secs: 3600,      // 1 hour
             max_lock_duration_secs: 2592000,   // 30 days
         });
 
-        // MintConfig -- production defaults
+        // MintConfig -- production defaults. H6: the cross-module relational
+        // floor (first_mint_hold <= UNREGISTERED_GRACE) validated at init too.
+        assert!(DEFAULT_FIRST_MINT_HOLD_SECS <= nft::get_unregistered_grace_secs(),
+            error::invalid_argument(E_HOLD_EXCEEDS_UNREGISTERED_GRACE));
         move_to(deployer, MintConfig {
             first_mint_hold_secs: DEFAULT_FIRST_MINT_HOLD_SECS,
             dvrf_timeout_blocks: DEFAULT_DVRF_TIMEOUT_BLOCKS,
@@ -1763,6 +1776,10 @@ module deadmkt::tokens {
             error::invalid_argument(E_INVALID_LOCK_DURATION));
         assert!(max_lock_duration_secs >= min_lock_duration_secs,
             error::invalid_argument(E_INVALID_LOCK_DURATION));
+        // H6: Exit-guarantee cap -- burns wait out live locks, so the max
+        // lock duration bounds the worst-case exit delay. Frozen at keyburn.
+        assert!(max_lock_duration_secs <= MAX_LOCK_DURATION_CAP_SECS,
+            error::invalid_argument(E_LOCK_CAP_EXCEEDED));
 
         let config = borrow_global_mut<LockConfig>(@deadmkt);
         config.min_lock_duration_secs = min_lock_duration_secs;
@@ -1793,6 +1810,13 @@ module deadmkt::tokens {
             error::invalid_argument(E_INVALID_LOCK_DURATION));
         assert!(rotation_hour_step >= 1,
             error::invalid_argument(E_INVALID_LOCK_DURATION));
+        // H6: cross-module relational floor -- a living trustee can always
+        // claim their first mint before becoming judgeable (H4's
+        // pre-registration is_abandoned arm keys on created_at +
+        // UNREGISTERED_GRACE). This update path is the only place that can
+        // violate the relation; init_module asserts it for the defaults.
+        assert!(first_mint_hold_secs <= nft::get_unregistered_grace_secs(),
+            error::invalid_argument(E_HOLD_EXCEEDS_UNREGISTERED_GRACE));
 
         let config = borrow_global_mut<MintConfig>(@deadmkt);
         config.first_mint_hold_secs = first_mint_hold_secs;

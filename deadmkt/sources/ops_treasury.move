@@ -47,6 +47,15 @@ module deadmkt::ops_treasury {
     const E_ADMIN_BURNED: u64 = 8;             // post-keyburn: admin field is sentinel, updates blocked
     const E_ZERO_ADDRESS: u64 = 9;
     const E_MAX_REFUND_BPS_OUT_OF_RANGE: u64 = 10;  // max_refund_bps must be <= 10_000
+    // H6 anti-fossilization floors (fire at BOTH init and update):
+    const E_ZERO_DECAY_PERIOD: u64 = 11;       // decay_period_secs == 0 would divide-by-zero
+                                               // in the refund formula -- bricking every
+                                               // non-carve-out burn FOREVER post-keyburn.
+    const E_ZERO_DVRF_TOP_UP: u64 = 12;        // dvrf_top_up_amount == 0 starves dVRF ->
+                                               // minting freezes post-keyburn.
+    const E_DECAY_TOO_HIGH: u64 = 13;          // decay_per_period > mint_fee is nonsensical
+                                               // (a refund cannot decay faster than one full
+                                               // mint fee per period) and an overflow hazard.
     const BPS_DENOMINATOR: u64 = 10_000;            // basis-points denominator (100% = 10_000 bps)
 
     // ================================================================
@@ -201,6 +210,17 @@ module deadmkt::ops_treasury {
             is_below_low_balance_threshold: true,
         });
 
+        // H6: floors fire at BOTH init and update -- an assert living only
+        // in update_config never inspects the defaults, so a bad default
+        // would ship pre-validated by nothing.
+        assert_config_floors(
+            DEFAULT_MINT_FEE,
+            DEFAULT_DVRF_TOP_UP_AMOUNT,
+            DEFAULT_DECAY_PER_PERIOD,
+            DEFAULT_DECAY_PERIOD_SECS,
+            DEFAULT_MAX_REFUND_BPS,
+        );
+
         move_to(deployer, OpsTreasuryConfig {
             mint_fee: DEFAULT_MINT_FEE,
             dvrf_top_up_amount: DEFAULT_DVRF_TOP_UP_AMOUNT,
@@ -214,6 +234,28 @@ module deadmkt::ops_treasury {
             max_refund_bps: DEFAULT_MAX_REFUND_BPS,
             admin: deployer_addr,
         });
+    }
+
+    /// H6: the anti-fossilization floors, shared by init_module and
+    /// update_config. Every value here is frozen forever at AOE6 keyburn,
+    /// so the enforcement point must make the fossilizable-bad states
+    /// unrepresentable:
+    ///   - decay_period_secs > 0 (divide-by-zero would brick every
+    ///     non-carve-out burn -- the single most dangerous fossilizable state)
+    ///   - dvrf_top_up_amount > 0 (zero starves dVRF -> minting freezes)
+    ///   - decay_per_period <= mint_fee (sane cap / overflow guard)
+    ///   - max_refund_bps <= 10_000
+    fun assert_config_floors(
+        mint_fee: u64,
+        dvrf_top_up_amount: u64,
+        decay_per_period: u64,
+        decay_period_secs: u64,
+        max_refund_bps: u64,
+    ) {
+        assert!(decay_period_secs > 0, error::invalid_argument(E_ZERO_DECAY_PERIOD));
+        assert!(dvrf_top_up_amount > 0, error::invalid_argument(E_ZERO_DVRF_TOP_UP));
+        assert!(decay_per_period <= mint_fee, error::invalid_argument(E_DECAY_TOO_HIGH));
+        assert!(max_refund_bps <= BPS_DENOMINATOR, error::invalid_argument(E_MAX_REFUND_BPS_OUT_OF_RANGE));
     }
 
     // ================================================================
@@ -363,9 +405,10 @@ module deadmkt::ops_treasury {
         assert!(config.admin != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(config.admin == admin_addr, error::permission_denied(E_NOT_ADMIN));
         assert!(automation_owner_address != @0x0, error::invalid_argument(E_ZERO_ADDRESS));
-        // Sanity check: max_refund_bps cannot exceed 100% (10,000 bps).
-        // We don't enforce a floor (admin can set 0 for a "full burn fee").
-        assert!(max_refund_bps <= BPS_DENOMINATOR, error::invalid_argument(E_MAX_REFUND_BPS_OUT_OF_RANGE));
+        // H6: same floors as init_module (incl. max_refund_bps <= 10_000;
+        // no bps floor -- admin can set 0 for a "full burn fee").
+        assert_config_floors(mint_fee, dvrf_top_up_amount, decay_per_period,
+            decay_period_secs, max_refund_bps);
 
         config.mint_fee = mint_fee;
         config.dvrf_top_up_amount = dvrf_top_up_amount;

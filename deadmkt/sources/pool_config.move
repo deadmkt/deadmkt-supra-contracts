@@ -55,6 +55,7 @@ module deadmkt::pool_config {
     const E_MIN_TRADE_ZERO: u64 = 21;
     const E_LIVE_COUNT_UNDERFLOW: u64 = 22;     // invariant guard: live_nft_count underflow / positivity
     const E_ADMIN_BURNED: u64 = 23;             // H1: admin is the keyburn sentinel
+    const E_SETTLEMENT_AGE_TOO_HIGH: u64 = 24;  // H6: settlement_max_age above the hard cap
 
     // ================================================================
     // Constants
@@ -66,6 +67,14 @@ module deadmkt::pool_config {
     /// replaces the admin with this address; every admin entry then aborts
     /// E_ADMIN_BURNED.
     const BURNED_ADMIN_SENTINEL: address = @0x0;
+
+    /// H6: hard cap on settlement_max_age -- an EXIT-GUARANTEE parameter
+    /// (S1): it bounds the quiet-clock re-stamp window (a counterparty can
+    /// settle a member's still-valid signed commitments, refreshing their
+    /// stamp, for at most this many batches after the member's LAST signed
+    /// commitment; worst-case burn delay = settlement_max_age + K).
+    /// PLACEHOLDER 720 batches (~K's scale) pending user calibration at AOE6.
+    const SETTLEMENT_MAX_AGE_CAP: u64 = 720;
 
     // H2: Quiet-period / report window, in batches. The ONE constant read by
     // BOTH report acceptance (settlement::report_commit_violation STEP 3) and
@@ -347,6 +356,15 @@ module deadmkt::pool_config {
         let deployer_addr = signer::address_of(deployer);
         let current_block = block::get_current_block_height();
 
+        // H6: floors fire at BOTH init and update (the Exit-guarantee cap
+        // on settlement_max_age plus the existing R54 relation).
+        let init_settlement_max_age = 30;   // R54: raised from 10 after testnet log analysis
+        let init_rushed_grace = 30;         // R54: must >= settlement_max_age
+        assert!(init_settlement_max_age <= SETTLEMENT_MAX_AGE_CAP,
+            error::invalid_argument(E_SETTLEMENT_AGE_TOO_HIGH));
+        assert!(init_rushed_grace >= init_settlement_max_age,
+            error::invalid_argument(E_GRACE_TOO_LOW));
+
         move_to(deployer, BatchParams {
             blocks_per_batch: 20,
             commit_blocks: 6,
@@ -354,8 +372,8 @@ module deadmkt::pool_config {
             match_blocks: 2,
             swap_blocks: 4,
             commits_per_batch: 3,
-            settlement_max_age: 30,     // R54: raised from 10 after testnet log analysis
-            rushed_grace_batches: 30,   // R54: must >= settlement_max_age
+            settlement_max_age: init_settlement_max_age,
+            rushed_grace_batches: init_rushed_grace,
         });
 
         move_to(deployer, BatchEpoch {
@@ -606,6 +624,12 @@ module deadmkt::pool_config {
         assert!(swap_blocks >= 1, error::invalid_argument(E_PHASE_TOO_SHORT));
         assert!(commits_per_batch >= 1, error::invalid_argument(E_COMMITS_TOO_LOW));
         assert!(settlement_max_age >= 10, error::invalid_argument(E_SETTLEMENT_AGE_TOO_LOW));
+        // H6: Exit-guarantee cap (S1) -- settlement_max_age bounds the
+        // quiet-clock re-stamp window, so it must be capped or a fossilized
+        // config could stretch the worst-case exit delay unboundedly.
+        // init default (30) satisfies the cap by inspection + pinning test.
+        assert!(settlement_max_age <= SETTLEMENT_MAX_AGE_CAP,
+            error::invalid_argument(E_SETTLEMENT_AGE_TOO_HIGH));
         // R54: rushed withdrawal must not execute before in-flight settlements land
         assert!(
             rushed_grace_batches >= settlement_max_age,
@@ -1481,6 +1505,10 @@ module deadmkt::pool_config {
     /// settlement::report_commit_violation and exits::burn_trustee_nft MUST
     /// read this accessor -- never a second number.
     public fun get_report_window_batches(): u64 { REPORT_WINDOW_BATCHES }
+
+    #[view]
+    /// H6: the Exit-guarantee hard cap on settlement_max_age.
+    public fun get_settlement_max_age_cap(): u64 { SETTLEMENT_MAX_AGE_CAP }
 
     #[view]
     /// (has_stamp, last_settled_batch). (false, 0) if the NFT never settled.

@@ -393,4 +393,64 @@ module deadmkt::ops_treasury_tests {
         // ops_treasury balance is 0 (< 10K), so abort E_OPS_TREASURY_INSUFFICIENT.
         ops_treasury::top_up_automation_owner(caller);
     }
+
+    // ================================================================
+    // H6: anti-fossilization floors on update_config (each also fires at
+    // init via the shared assert_config_floors helper)
+    // ================================================================
+
+    // decay_period_secs = 0 would divide-by-zero in the refund formula --
+    // bricking every non-carve-out burn forever post-keyburn.
+    #[test(framework = @0x1, deployer = @deadmkt)]
+    #[expected_failure(abort_code = 0x1000B, location = deadmkt::ops_treasury)] // E_ZERO_DECAY_PERIOD=11
+    fun test_h6_zero_decay_period_rejected(framework: &signer, deployer: &signer) {
+        setup_test(framework, deployer);
+        ops_treasury::update_config(
+            deployer,
+            ops_treasury::get_mint_fee(),
+            ops_treasury::get_dvrf_top_up_amount(),
+            ops_treasury::get_donation_cap(),
+            ops_treasury::get_decay_per_period(),
+            0, // decay_period_secs
+            @deadmkt,
+            ops_treasury::get_low_balance_threshold(),
+            ops_treasury::get_max_refund_bps(),
+        );
+    }
+
+    // dvrf_top_up_amount = 0 starves dVRF -> minting freezes post-keyburn.
+    #[test(framework = @0x1, deployer = @deadmkt)]
+    #[expected_failure(abort_code = 0x1000C, location = deadmkt::ops_treasury)] // E_ZERO_DVRF_TOP_UP=12
+    fun test_h6_zero_dvrf_top_up_rejected(framework: &signer, deployer: &signer) {
+        setup_test(framework, deployer);
+        ops_treasury::update_config(
+            deployer,
+            ops_treasury::get_mint_fee(),
+            0, // dvrf_top_up_amount
+            ops_treasury::get_donation_cap(),
+            ops_treasury::get_decay_per_period(),
+            ops_treasury::get_decay_period_secs(),
+            @deadmkt,
+            ops_treasury::get_low_balance_threshold(),
+            ops_treasury::get_max_refund_bps(),
+        );
+    }
+
+    // decay_per_period > mint_fee: sane-cap / overflow guard.
+    #[test(framework = @0x1, deployer = @deadmkt)]
+    #[expected_failure(abort_code = 0x1000D, location = deadmkt::ops_treasury)] // E_DECAY_TOO_HIGH=13
+    fun test_h6_decay_above_mint_fee_rejected(framework: &signer, deployer: &signer) {
+        setup_test(framework, deployer);
+        ops_treasury::update_config(
+            deployer,
+            ops_treasury::get_mint_fee(),
+            ops_treasury::get_dvrf_top_up_amount(),
+            ops_treasury::get_donation_cap(),
+            ops_treasury::get_mint_fee() + 1, // decay_per_period > mint_fee
+            ops_treasury::get_decay_period_secs(),
+            @deadmkt,
+            ops_treasury::get_low_balance_threshold(),
+            ops_treasury::get_max_refund_bps(),
+        );
+    }
 }

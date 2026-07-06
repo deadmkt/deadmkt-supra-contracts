@@ -1269,4 +1269,27 @@ module deadmkt::exits_tests {
         let (ops, pc, set, nft_b) = exits::keyburn_status();
         assert!(ops && pc && set && nft_b, 4004);
     }
+
+    // ================================================================
+    // H6/H7 pinning: floors of the pure (no-update-path) constants.
+    // Their enforcement point is compile-time -- these tests pin the
+    // values so a future edit that violates a floor fails the suite.
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt)]
+    fun test_h6_pure_constant_floor_pins(framework: &signer, deployer: &signer) {
+        setup_test(framework, deployer);
+
+        // GRACE_WINDOW (bootstrap lockout): > 0, time-only.
+        assert!(exits::get_bootstrap_grace_secs() > 0, 4100);
+        // REACTIVATE_GRACE_SECS: > 0.
+        assert!(escrow::get_reactivate_grace_secs() > 0, 4101);
+        // UNREGISTERED_GRACE: > 0 AND >= first_mint_hold (production default
+        // is live here -- exits_tests never lowers MintConfig).
+        let grace = nft::get_unregistered_grace_secs();
+        let (first_mint_hold, _, _, _, _) = tokens::get_mint_config();
+        assert!(grace > 0 && first_mint_hold <= grace, 4102);
+        // REPORT_WINDOW_BATCHES (K): > 0 (cap pinned at H7 post-AOE5-M).
+        assert!(pool_config::get_report_window_batches() > 0, 4103);
+    }
 }
