@@ -34,7 +34,12 @@ module deadmkt::escrow {
     use supra_framework::fungible_asset::{Self, Metadata, FungibleAsset};
     use supra_framework::primary_fungible_store;
 
-    use aptos_std::table::{Self, Table};
+    // H5: Escrow.balances is a TableWithLength (aliased to the old names so
+    // every call site reads unchanged) PRECISELY so the terminal burn can
+    // destroy the Escrow resource outright -- plain aptos_std::table::Table
+    // has no public destroy, which is what forced the old "leave the ghost
+    // Escrow in place" comment and the re-mint balance-inheritance bug.
+    use aptos_std::table_with_length::{Self as table, TableWithLength as Table};
 
     use deadmkt::nft;
     use deadmkt::pool_config;
@@ -375,7 +380,10 @@ module deadmkt::escrow {
             error::invalid_argument(E_INVALID_HOLDING_PERIOD)
         );
 
-        // Create or reset Escrow (may exist as ghost from prior deregistration)
+        // Create or reset Escrow. H5: a ghost Escrow can only come from
+        // deregister_trader (which ASSERTED zero balances) -- the burn path
+        // destroys the resource outright -- so the reuse below can no longer
+        // inherit a stranded remainder.
         if (exists<Escrow>(trustee_addr)) {
             let escrow = borrow_global_mut<Escrow>(trustee_addr);
             escrow.nft_id = nft_id;
@@ -501,17 +509,38 @@ module deadmkt::escrow {
         min_balance
     }
 
-    /// Compute the maximum equal EMM/KAY/TEE triple available in nft_id's
-    /// escrow, with no caller authorisation. Used by tokens::burn_to_supra_for_exit
-    /// (called only from the exits orchestrator). Returns (trustee_addr, min_triple).
-    /// If no Escrow exists at the trustee address, returns (trustee_addr, 0).
-    public(friend) fun compute_min_triple_for_exit(nft_id: u64): (address, u64) acquires Escrow {
+    // compute_min_triple_for_exit removed (H5): the exit path converts the
+    // ENTIRE per-token remainder (tokens::convert_full_remainder_for_exit),
+    // not just the balanced triple. min_triple stays for the two authorize_*
+    // paths (claim_all / rushed), which keep the equal-triple rule --
+    // C-NO-PT-WD remains in force everywhere outside the terminal burn.
+
+    /// H5: terminal teardown -- destroy the Escrow resource outright, after
+    /// the full-remainder conversion drained it. Every remaining balance
+    /// entry must be zero (E_ESCROW_NOT_EMPTY otherwise), and destroy_empty
+    /// is a second, structural guarantee that nothing survives. Burned is
+    /// genuinely terminal: no ghost escrow, no re-mint balance inheritance,
+    /// storage reclaimed (H7 lemma e).
+    public(friend) fun destroy_escrow_for_exit(nft_id: u64) acquires Escrow {
         let trustee_addr = get_trustee_addr(nft_id);
         if (!exists<Escrow>(trustee_addr)) {
-            return (trustee_addr, 0)
+            return
         };
-        let escrow = borrow_global<Escrow>(trustee_addr);
-        (trustee_addr, min_triple(escrow))
+        let Escrow { nft_id: _, balances, known_tokens, last_activity_at: _ } =
+            move_from<Escrow>(trustee_addr);
+        let i = 0;
+        let len = vector::length(&known_tokens);
+        while (i < len) {
+            let token = *vector::borrow(&known_tokens, i);
+            if (table::contains(&balances, token)) {
+                let bal = table::remove(&mut balances, token);
+                assert!(bal == 0, error::invalid_state(E_ESCROW_NOT_EMPTY));
+            };
+            i = i + 1;
+        };
+        // Every key is inserted via ensure_balance_entry, which mirrors it
+        // into known_tokens -- so the loop above emptied the table.
+        table::destroy_empty(balances);
     }
 
     /// Caller-less variant of deregister_trader used by exits::execute_burn_pair.
@@ -1217,5 +1246,12 @@ module deadmkt::escrow {
             };
             i = i + 1;
         };
+    }
+
+    // H5 test helper: does an Escrow resource still exist for nft_id's
+    // trustee (lemma-e assertions: after burn, no member-keyed resource).
+    #[test_only]
+    public fun escrow_exists_for_test(nft_id: u64): bool {
+        exists<Escrow>(get_trustee_addr(nft_id))
     }
 }

@@ -121,6 +121,10 @@ module deadmkt::tokens {
     const E_AMOUNT_BELOW_TRADE_MIN: u64 = 31;
     const E_DUST_TOO_LARGE: u64 = 32;
     const E_SELF_DONATE: u64 = 33;
+    const E_SUPRA_OVERFLOW: u64 = 34;  // H5/F6: exit-path conversion exceeds u64 SUPRA
+
+    // F6/H7 lemma f: u64 ceiling for exit-path u128 intermediates.
+    const U64_MAX_U128: u128 = 18446744073709551615;
 
     // ================================================================
     // Resources
@@ -312,7 +316,9 @@ module deadmkt::tokens {
     const BURN_REASON_PROFIT_TAKEOUT: u8 = 1;   // profit takeout; SUPRA to the recipient (payout)
     const BURN_REASON_RUSHED_WITHDRAWAL: u8 = 2; // emergency exit; SUPRA to the recipient (payout)
     const BURN_REASON_CLAIM_ALL: u8 = 3;        // end-of-life exit; SUPRA to the recipient (payout)
-    const BURN_REASON_BURN_EXIT: u8 = 4;        // exits::burn_trustee_nft sweep; SUPRA to the recipient (payout)
+    // 4 RETIRED at H5 (was BURN_REASON_BURN_EXIT): the terminal burn's
+    // full-remainder conversion emits ExitConversionExecuted (per-token
+    // amounts) instead of MktBurned. Value reserved -- do not reuse.
 
     #[event]
     struct MktBurned has drop, store {
@@ -324,6 +330,22 @@ module deadmkt::tokens {
         // 0=from_escrow, 1=profit_takeout, 2=rushed_withdrawal,
         // 3=claim_all, 4=burn_exit. See BURN_REASON_* consts.
         reason: u8,
+    }
+
+    #[event]
+    /// H5: emitted by the terminal burn's full-remainder conversion (one
+    /// per burn with a nonzero remainder). Replaces MktBurned reason=4 --
+    /// per-token amounts are first-class because the remainder may be
+    /// imbalanced.
+    struct ExitConversionExecuted has drop, store {
+        nft_id: u64,
+        trustee: address,
+        recipient: address,          // payout (trustee path) or trustee (fallback)
+        emm_burned: u64,
+        kay_burned: u64,
+        tee_burned: u64,
+        supra_paid: u64,
+        timestamp: u64,
     }
 
     #[event]
@@ -1367,8 +1389,11 @@ module deadmkt::tokens {
         gs.circulating_k = gs.circulating_k - burn_amount;
         gs.circulating_t = gs.circulating_t - burn_amount;
 
-        // Return SUPRA value
-        burn_amount * 3 * SUPRA_PER_TOKEN_UNIT
+        // Return SUPRA value -- u128 intermediates (F6 exit-path sweep;
+        // H7 lemma f), asserted back into u64.
+        let supra_128 = (burn_amount as u128) * 3 * (SUPRA_PER_TOKEN_UNIT as u128);
+        assert!(supra_128 <= U64_MAX_U128, error::invalid_state(E_SUPRA_OVERFLOW));
+        (supra_128 as u64)
     }
 
     // ================================================================
@@ -1415,26 +1440,64 @@ module deadmkt::tokens {
     }
 
     // ================================================================
-    // burn_to_supra_for_exit -- friend variant for exits::execute_burn_pair
+    // H5: convert_full_remainder_for_exit -- terminal conversion for
+    // exits::burn_trustee_nft (replaces the min-triple burn_to_supra_for_exit)
     // ================================================================
 
-    /// No-signer variant of claim_all_as_supra used by the burn-exit orchestrator.
-    /// Drains the equal EMM/KAY/TEE triple from nft_id's escrow, burns the
-    /// triple, returns SUPRA to `recipient`. Bypasses holding-period +
-    /// grace-period + R52 checks (the burn-exit choice supersedes them).
+    /// Convert the ENTIRE escrow remainder per-token at the fixed peg
+    /// (SUPRA_PER_TOKEN_UNIT), pay the SUPRA to `recipient`, leave every
+    /// balance at zero. No-signer; called ONLY by the burn orchestrator.
     ///
-    /// Returns the SUPRA amount paid to the recipient (for the BurnExecuted event).
-    /// Returns 0 if no escrow exists or escrow is empty.
-    public(friend) fun burn_to_supra_for_exit(
+    /// EXPLICIT CARVE-OUT from C-NO-PT-WD: this is an internal one-shot exit
+    /// conversion inside the terminal burn, NOT a user-facing per-token
+    /// withdrawal path -- C-NO-PT-WD stays in force everywhere else (the
+    /// authorize_* paths keep the equal-triple rule). Solvency is
+    /// per-token-unit by identity: every unit was minted against exactly
+    /// SUPRA_PER_TOKEN_UNIT of backing and converts at the same constant
+    /// (I2); circulating counters decrement exactly here (I5); all
+    /// multiplies in u128 (F6; H7 lemma f).
+    ///
+    /// Returns the SUPRA paid (0 if no escrow or empty escrow).
+    public(friend) fun convert_full_remainder_for_exit(
         nft_id: u64,
         recipient: address,
     ): u64 acquires Treasury, GlobalMintState, TokenCaps {
-        let (trustee_addr, burn_amount) = escrow::compute_min_triple_for_exit(nft_id);
-        if (burn_amount == 0) {
+        let trustee_addr = nft::get_trustee_address(nft_id);
+
+        let emm_meta = get_metadata_address(SYMBOL_EMM);
+        let kay_meta = get_metadata_address(SYMBOL_KAY);
+        let tee_meta = get_metadata_address(SYMBOL_TEE);
+
+        let emm_bal = escrow::get_balance(nft_id, emm_meta);
+        let kay_bal = escrow::get_balance(nft_id, kay_meta);
+        let tee_bal = escrow::get_balance(nft_id, tee_meta);
+
+        if (emm_bal > 0) {
+            fa_burn(escrow::debit_escrow(trustee_addr, emm_meta, emm_bal), SYMBOL_EMM);
+        };
+        if (kay_bal > 0) {
+            fa_burn(escrow::debit_escrow(trustee_addr, kay_meta, kay_bal), SYMBOL_KAY);
+        };
+        if (tee_bal > 0) {
+            fa_burn(escrow::debit_escrow(trustee_addr, tee_meta, tee_bal), SYMBOL_TEE);
+        };
+
+        // Sum + peg conversion entirely in u128 (lemma f: no exit-path
+        // arithmetic overflows at maximum representable balances).
+        let total_128 = (emm_bal as u128) + (kay_bal as u128) + (tee_bal as u128);
+        if (total_128 == 0) {
             return 0
         };
 
-        let supra_return = burn_triples_from_escrow(trustee_addr, burn_amount);
+        // I5: circulating decrements exactly match the burned amounts.
+        let gs = borrow_global_mut<GlobalMintState>(@deadmkt);
+        gs.circulating_m = gs.circulating_m - emm_bal;
+        gs.circulating_k = gs.circulating_k - kay_bal;
+        gs.circulating_t = gs.circulating_t - tee_bal;
+
+        let supra_128 = total_128 * (SUPRA_PER_TOKEN_UNIT as u128);
+        assert!(supra_128 <= U64_MAX_U128, error::invalid_state(E_SUPRA_OVERFLOW));
+        let supra_return = (supra_128 as u64);
 
         let treasury = borrow_global<Treasury>(@deadmkt);
         assert!(
@@ -1445,16 +1508,40 @@ module deadmkt::tokens {
             account::create_signer_with_capability(&treasury.signer_cap);
         coin::transfer<SupraCoin>(&treasury_signer, recipient, supra_return);
 
-        event::emit(MktBurned {
-            burner_address: trustee_addr,
-            recipient_address: recipient,
-            amount_each: burn_amount,
-            supra_returned: supra_return,
+        event::emit(ExitConversionExecuted {
+            nft_id,
+            trustee: trustee_addr,
+            recipient,
+            emm_burned: emm_bal,
+            kay_burned: kay_bal,
+            tee_burned: tee_bal,
+            supra_paid: supra_return,
             timestamp: timestamp::now_seconds(),
-            reason: BURN_REASON_BURN_EXIT,
         });
 
         supra_return
+    }
+
+    /// H5: destroy the (fully-claimed) TokenVault at terminal burn. The burn
+    /// gate + expired-lock drain guarantee no unclaimed entry remains;
+    /// asserted structurally here -- either misreading of "active"
+    /// resurrects a ghost (a ghost VAULT under "active=unexpired", the F4
+    /// livelock under "active=any entry").
+    public(friend) fun destroy_token_vault_for_exit(trustee_addr: address)
+        acquires TokenVault
+    {
+        if (!exists<TokenVault>(trustee_addr)) {
+            return
+        };
+        let TokenVault { locks } = move_from<TokenVault>(trustee_addr);
+        let i = 0;
+        let len = vector::length(&locks);
+        while (i < len) {
+            assert!(vector::borrow(&locks, i).claimed,
+                error::invalid_state(E_HAS_ACTIVE_LOCKS));
+            i = i + 1;
+        };
+        // vector<TokenLock> has drop -- claimed husks are discarded.
     }
 
     // ================================================================
@@ -1920,6 +2007,27 @@ module deadmkt::tokens {
         false
     }
 
+    /// H5: true if the address has any unclaimed lock that is still LIVE
+    /// (unexpired). These are the only locks that block a burn -- the F4
+    /// wait-out; expired entries are drained by the conversion.
+    public fun has_unexpired_locks(addr: address): bool acquires TokenVault {
+        if (!exists<TokenVault>(addr)) {
+            return false
+        };
+        let now = timestamp::now_seconds();
+        let vault = borrow_global<TokenVault>(addr);
+        let i = 0;
+        let len = vector::length(&vault.locks);
+        while (i < len) {
+            let lock = vector::borrow(&vault.locks, i);
+            if (!lock.claimed && now < lock.minimum_unlock_at) {
+                return true
+            };
+            i = i + 1;
+        };
+        false
+    }
+
     /// H4: true if the address has any unclaimed lock whose expiry has
     /// passed (same comparator as unlock_to_escrow: claimable AT the
     /// boundary). These are the locks resolve_inactive may clear; unexpired
@@ -2021,5 +2129,12 @@ module deadmkt::tokens {
     #[test_only]
     public fun mint_state_exists_for_test(addr: address): bool {
         exists<NftMintState>(addr)
+    }
+
+    // H5 test helper: does a TokenVault still exist at addr (lemma-e
+    // assertions: after burn, no member-keyed resource).
+    #[test_only]
+    public fun token_vault_exists_for_test(addr: address): bool {
+        exists<TokenVault>(addr)
     }
 }

@@ -302,9 +302,10 @@ spec deadmkt::escrow {
     }
 
     // has_escrow returns true if Escrow resource exists at addr.
-    // Public view. R58 fund-safety is absorbed by call ordering in
-    // nft::destroy_pair (the caller first runs tokens::burn_to_supra_for_exit +
-    // escrow::deregister_for_exit), with no separate fund-safety table.
+    // Public view. R58 fund-safety is absorbed by call ordering in the burn
+    // orchestrator (exits runs tokens::convert_full_remainder_for_exit +
+    // escrow::deregister_for_exit + destroy_escrow_for_exit before
+    // nft::destroy_trustee_nft), with no separate fund-safety table.
     spec has_escrow(addr: address): bool {
         ensures result == exists<Escrow>(addr);
     }

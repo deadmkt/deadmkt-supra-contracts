@@ -2413,4 +2413,132 @@ module deadmkt::tokens_tests {
         account::create_account_for_test(signer::address_of(janitor));
         exits::resolve_inactive(janitor, nft_id);
     }
+
+    // ================================================================
+    // T-TK-H5a: imbalanced-remainder burn converts EVERYTHING at the peg --
+    // nothing stranded, exact conservation, terminal resources destroyed
+    // (H7 lemma e)
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, other = @0xCAFE, payout = @0xFACE)]
+    fun test_tk_h5_imbalanced_remainder_full_conversion(
+        framework: &signer, deployer: &signer,
+        trustee: &signer, other: &signer, payout: &signer,
+    ) acquires TestMintCap {
+        let nft_id = setup_registered_trader(framework, deployer, trustee,
+            signer::address_of(other), EVEN_SUPRA);
+        let trustee_addr = signer::address_of(trustee);
+        tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
+        tokens::claim_mint(trustee);
+
+        // Second registered trader to receive dust (creates the imbalance).
+        let other_nft = setup_second_trader(other, trustee_addr, 0);
+
+        // Allow dust donations (min_trade must be > donated amount).
+        pool_config::update_min_trade_quantity(deployer, 20000000);
+        let dust = 10000000; // 0.1 EMM
+        tokens::donate_dust(trustee, other_nft, 0, dust);
+
+        // Trustee escrow now imbalanced: EMM = EVEN - dust, KAY/TEE = EVEN.
+        let emm_meta = tokens::get_metadata_address(0);
+        assert!(escrow::get_balance(nft_id, emm_meta) == EVEN_AMOUNT - dust, 9200);
+
+        // Clear the bootstrap lockout, then trustee-path burn to `payout`.
+        advance_time(framework, 86_401);
+        let payout_addr = signer::address_of(payout);
+        account::create_account_for_test(payout_addr);
+        let payout_signer = account::create_signer_for_test(payout_addr);
+        coin::register<SupraCoin>(&payout_signer);
+
+        let treasury_before = tokens::get_treasury_balance();
+        exits::burn_trustee_nft(trustee, nft_id, payout_addr);
+
+        // FULL conversion: (3*EVEN - dust) units * SUPRA_PER_TOKEN_UNIT.
+        // The old min-triple sweep would have paid only 3*(EVEN - dust) and
+        // stranded 2*dust units in a ghost escrow.
+        let expected_supra = (EVEN_AMOUNT * 3 - dust) * 100;
+        assert!(coin::balance<SupraCoin>(payout_addr) == expected_supra, 9201);
+
+        // Exact conservation: treasury paid out exactly the converted
+        // backing; the donated dust's backing stays behind for `other`.
+        assert!(tokens::get_treasury_balance() == treasury_before - expected_supra, 9202);
+        assert!(tokens::get_treasury_balance() == dust * 100, 9203);
+
+        // I5: circulating reflects only the dust still held by `other`.
+        let (circ_m, circ_k, circ_t) = tokens::get_circulating_supply();
+        assert!(circ_m == dust && circ_k == 0 && circ_t == 0, 9204);
+
+        // Lemma (e): no member-keyed resource survives the burn.
+        assert!(!escrow::escrow_exists_for_test(nft_id), 9205);
+        assert!(!tokens::token_vault_exists_for_test(trustee_addr), 9206);
+        assert!(!tokens::mint_state_exists_for_test(trustee_addr), 9207);
+        assert!(nft::is_burned(nft_id), 9208);
+    }
+
+    // ================================================================
+    // T-TK-H5b: an EXPIRED-but-unclaimed lock at burn time is drained into
+    // the conversion; the emptied TokenVault is destroyed with the rest
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE, payout = @0xFACE)]
+    fun test_tk_h5_expired_lock_drained_at_burn(
+        framework: &signer, deployer: &signer,
+        trustee: &signer, ben: &signer, payout: &signer,
+    ) acquires TestMintCap {
+        let nft_id = setup_registered_trader(framework, deployer, trustee,
+            signer::address_of(ben), EVEN_SUPRA);
+        let trustee_addr = signer::address_of(trustee);
+        tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
+        tokens::claim_mint(trustee);
+
+        // Lock 0.1 EMM for an hour and never unlock it.
+        tokens::lock_from_escrow(trustee, 0, 10000000, 3600);
+        assert!(tokens::has_active_locks(trustee_addr), 9300);
+
+        // Past the lockout AND the lock expiry.
+        advance_time(framework, 86_401);
+        assert!(tokens::has_expired_unclaimed_locks(trustee_addr), 9301);
+
+        let payout_addr = signer::address_of(payout);
+        account::create_account_for_test(payout_addr);
+        let payout_signer = account::create_signer_for_test(payout_addr);
+        coin::register<SupraCoin>(&payout_signer);
+
+        exits::burn_trustee_nft(trustee, nft_id, payout_addr);
+
+        // The expired lock was drained back into escrow and converted with
+        // everything else: the payout received the FULL original mint.
+        assert!(coin::balance<SupraCoin>(payout_addr) == EVEN_AMOUNT * 3 * 100, 9302);
+        assert!(tokens::get_treasury_balance() == 0, 9303);
+
+        // Vault empty + destroyed; escrow + mint state gone (lemma e).
+        assert!(!tokens::token_vault_exists_for_test(trustee_addr), 9304);
+        assert!(!escrow::escrow_exists_for_test(nft_id), 9305);
+        assert!(!tokens::mint_state_exists_for_test(trustee_addr), 9306);
+    }
+
+    // ================================================================
+    // T-TK-H5c: an UNEXPIRED lock blocks the burn (F4 wait-out at the
+    // terminal transition -- never break a live lock)
+    // ================================================================
+
+    #[test(framework = @0x1, deployer = @deadmkt, trustee = @0xBEEF, ben = @0xCAFE)]
+    #[expected_failure(abort_code = 0x3001B, location = deadmkt::tokens)]
+    fun test_tk_h5_unexpired_lock_blocks_burn(
+        framework: &signer, deployer: &signer, trustee: &signer, ben: &signer,
+    ) acquires TestMintCap {
+        let nft_id = setup_registered_trader(framework, deployer, trustee,
+            signer::address_of(ben), EVEN_SUPRA);
+        tokens::request_mint(trustee, EVEN_AMOUNT, EVEN_AMOUNT, EVEN_AMOUNT);
+        tokens::claim_mint(trustee);
+
+        // Lock for 40 days (config widened), then try to burn on day 1+.
+        tokens::update_lock_config(deployer, 3600, 90 * SECONDS_PER_DAY);
+        tokens::lock_from_escrow(trustee, 0, 10000000, 40 * SECONDS_PER_DAY);
+        advance_time(framework, 86_401);
+
+        // Expired-drain finds nothing; the trio gate aborts on the live
+        // lock: tokens::E_HAS_ACTIVE_LOCKS (invalid_state(27) = 0x3001B).
+        exits::burn_trustee_nft(trustee, nft_id, signer::address_of(ben));
+    }
 }

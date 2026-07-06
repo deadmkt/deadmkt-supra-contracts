@@ -35,7 +35,8 @@
 ///
 /// Two payout destinations:
 ///   - Mint-fee refund (from ops_treasury)    -> sponsor (on-chain, immutable)
-///   - Leftover-token-burn-to-SUPRA           -> recipient (payout, supplied
+///   - Full-remainder conversion (H5: the ENTIRE escrow, per-token at the
+///     peg -- not just the balanced triple)   -> recipient (payout, supplied
 ///                                               by the trustee per-call from
 ///                                               node config)
 ///
@@ -250,23 +251,41 @@ module deadmkt::exits {
 
         // ---- 5. Pending-state gate (H4 -- the safe_deregister trio) ----
         //
-        // One shared gate: no unclaimed PendingMint (its SUPRA backing sits
-        // in PendingMintEscrow and would strand -- rev6), not the global dVRF
-        // trigger (burning would strand the 6-in-7 roll outcome), no
-        // unclaimed locks (H5 drains expired entries into the conversion; a
-        // live lock is waited out -- F4). A LIVING trustee resolves these
-        // via claim_mint / cancel_pending_mint (dVRF trigger only) /
+        // H5 first drains EXPIRED-but-unclaimed locks back into escrow (the
+        // conversion below picks them up), so the trio gate only blocks on
+        // genuinely LIVE state: an unclaimed PendingMint (its SUPRA backing
+        // sits in PendingMintEscrow and would strand -- rev6), the global
+        // dVRF trigger (burning would strand the 6-in-7 roll outcome), or an
+        // UNEXPIRED lock (the F4 wait-out -- a lock is a public market
+        // supply signal and is never broken). A LIVING trustee resolves
+        // these via claim_mint / cancel_pending_mint (dVRF trigger only) /
         // unlock_to_escrow; for the DEAD, resolve_inactive clears them
         // permissionlessly.
+        if (tokens::has_expired_unclaimed_locks(trustee_addr)) {
+            tokens::unlock_expired_for_resolve(trustee_addr);
+        };
         tokens::assert_no_pending_state(trustee_addr);
 
-        // ---- 6. Token sweep (drains escrow, sends SUPRA to the payout) ----
-
-        let supra_to_recipient = tokens::burn_to_supra_for_exit(nft_id, payout);
+        // ---- 6. Terminal conversion (H5: ENTIRE remainder, per-token) ----
+        //
+        // Converts every escrowed unit -- balanced or not -- at the fixed
+        // peg and pays the payout address. Nothing is stranded; the old
+        // min-triple sweep left any imbalanced remainder in a ghost escrow
+        // that a same-address re-mint inherited.
+        let supra_to_recipient = tokens::convert_full_remainder_for_exit(nft_id, payout);
 
         // ---- 7. Escrow deregister (single decrement site for live_nft_count) ----
 
         escrow::deregister_for_exit(nft_id);
+
+        // ---- 7b. Terminal resource teardown (H5) ----
+        //
+        // Escrow destroyed outright (asserts every balance is zero); the
+        // fully-claimed TokenVault destroyed with it. Together with the NFT
+        // + NftMintState destruction below: after burn, NO resource keyed to
+        // the member address holds value (H7 lemma e).
+        escrow::destroy_escrow_for_exit(nft_id);
+        tokens::destroy_token_vault_for_exit(trustee_addr);
 
         // ---- 8. Compute refund ----
 
@@ -285,10 +304,15 @@ module deadmkt::exits {
 
         let mint_ts = nft::get_mint_timestamp(nft_id);
         let tenure_secs = if (now > mint_ts) { now - mint_ts } else { 0 };
-        let total_decay = (tenure_secs * decay_per_period) / decay_period_secs;
+        // Decay + cap math in u128 (F6 exit-path sweep; H7 lemma f). The
+        // result is <= max_refund <= mint_fee, so the u64 cast is safe.
+        let total_decay_128 = ((tenure_secs as u128) * (decay_per_period as u128))
+            / (decay_period_secs as u128);
         // rev5: cap starts at max_refund (= mint_fee * bps / 10_000), not mint_fee.
-        let max_refund = (mint_fee * max_refund_bps) / BPS_DENOMINATOR;
-        let nominal = if (total_decay >= max_refund) { 0 } else { max_refund - total_decay };
+        let max_refund_128 = ((mint_fee as u128) * (max_refund_bps as u128))
+            / (BPS_DENOMINATOR as u128);
+        let nominal = if (total_decay_128 >= max_refund_128) { 0 }
+            else { ((max_refund_128 - total_decay_128) as u64) };
 
         let refund = if (is_last_nft) {
             treasury_before     // last-NFT carve-out uncapped, drains residual
@@ -483,9 +507,13 @@ module deadmkt::exits {
 
         let mint_ts = nft::get_mint_timestamp(nft_id);
         let tenure_secs = if (now > mint_ts) { now - mint_ts } else { 0 };
-        let total_decay = (tenure_secs * decay_per_period) / decay_period_secs;
-        let max_refund = (mint_fee * max_refund_bps) / BPS_DENOMINATOR;
-        let nominal = if (total_decay >= max_refund) { 0 } else { max_refund - total_decay };
+        // Same u128 math as execute (F6 sweep; H7 lemma f).
+        let total_decay_128 = ((tenure_secs as u128) * (decay_per_period as u128))
+            / (decay_period_secs as u128);
+        let max_refund_128 = ((mint_fee as u128) * (max_refund_bps as u128))
+            / (BPS_DENOMINATOR as u128);
+        let nominal = if (total_decay_128 >= max_refund_128) { 0 }
+            else { ((max_refund_128 - total_decay_128) as u64) };
 
         let pro_rata = treasury / n_before;
         if (nominal < pro_rata) { nominal } else { pro_rata }
@@ -497,9 +525,9 @@ module deadmkt::exits {
     // trustee-path burn passes right now. Fallback-path eligibility
     // (is_abandoned) is caller-dependent and deliberately NOT part of this
     // view -- pair it with is_abandoned(nft_id) for the janitor preflight.
-    // NOTE (H5 forward-pointer): the GATE_LOCKS arm mirrors the current
-    // gate, which counts expired-but-unclaimed entries; H5's conversion
-    // drains those at burn, at which point this arm narrows to unexpired.
+    // The GATE_LOCKS arm checks UNEXPIRED locks only (H5): the burn drains
+    // expired-but-unclaimed entries into the conversion itself, so only a
+    // live lock actually blocks.
     #[view]
     public fun preview_burn(nft_id: u64): (u64, u64) {
         if (nft::is_burned(nft_id)) {
@@ -523,7 +551,7 @@ module deadmkt::exits {
         if (tokens::is_dvrf_trigger(trustee_addr)) {
             return (GATE_DVRF_TRIGGER, 0)
         };
-        if (tokens::has_active_locks(trustee_addr)) {
+        if (tokens::has_unexpired_locks(trustee_addr)) {
             return (GATE_LOCKS, 0)
         };
         (GATE_BURNABLE, preview_burn_refund(nft_id))
