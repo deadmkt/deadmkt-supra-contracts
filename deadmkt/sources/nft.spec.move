@@ -13,9 +13,16 @@ spec deadmkt::nft {
         invariant [global] exists<NFTRegistry>(@deadmkt) ==>
             global<NFTRegistry>(@deadmkt).next_id >= 1;
 
-        // Admin is never @0x0
-        invariant [global] exists<NftConfig>(@deadmkt) ==>
-            global<NftConfig>(@deadmkt).admin != @0x0;
+        // H1 (2026-07-06): the old "admin is never @0x0" invariant is GONE
+        // BY DESIGN -- @0x0 is now the keyburn sentinel, and admin == @0x0
+        // IS the (permanent) burned state. The invariant that survives:
+        // only burn_admin can write the sentinel (propose/confirm reject
+        // @0x0 as a new admin, and confirm asserts the admin is not the
+        // sentinel -- the resurrection guard).
+
+        // H7 spec pin: UNREGISTERED_GRACE_SECS floor (> 0; the relational
+        // half, >= first_mint_hold, is asserted in tokens at init+update).
+        invariant UNREGISTERED_GRACE_SECS > 0;
     }
 
     // ================================================================

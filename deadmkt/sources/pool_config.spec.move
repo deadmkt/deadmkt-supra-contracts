@@ -34,8 +34,21 @@ spec deadmkt::pool_config {
         invariant [global] exists<PoolConfig>(@deadmkt) ==>
             global<PoolConfig>(@deadmkt).num_pools >= 1;
 
-        invariant [global] exists<AdminConfig>(@deadmkt) ==>
-            global<AdminConfig>(@deadmkt).admin_address != @0x0;
+        // H1 (2026-07-06): the old "admin_address != @0x0" invariant is
+        // GONE BY DESIGN -- @0x0 is the keyburn sentinel; admin == @0x0 IS
+        // the burned state (propose_admin_transfer rejects @0x0 and
+        // confirm_admin_transfer asserts the admin is not the sentinel, so
+        // only burn_admin writes it).
+
+        // H7 spec pin: REPORT_WINDOW_BATCHES (K) floor. The ONE constant
+        // coupling report acceptance (settlement) and the burn quiet gate
+        // (exits) -- H7 lemma (c)'s partition rests on both reading this
+        // single value. Cap pinned after AOE5-M calibration.
+        invariant REPORT_WINDOW_BATCHES > 0;
+
+        // H6 spec pin: the settlement_max_age Exit-guarantee cap is itself
+        // positive and above the enforced floor (10).
+        invariant SETTLEMENT_MAX_AGE_CAP >= 10;
     }
 
     // ================================================================

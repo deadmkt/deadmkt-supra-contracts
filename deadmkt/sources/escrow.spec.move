@@ -14,6 +14,12 @@ spec deadmkt::escrow {
 
         invariant [global] exists<EscrowVault>(@deadmkt) ==>
             exists<TokenRegistry>(@deadmkt);
+
+        // H7 spec pin: REACTIVATE_GRACE_SECS floor (> 0). The recoverable /
+        // abandoned phase boundary (is_past_recovery is the strict
+        // complement of reactivate's acceptance window) collapses if the
+        // grace is zero.
+        invariant REACTIVATE_GRACE_SECS > 0;
     }
 
     // ================================================================

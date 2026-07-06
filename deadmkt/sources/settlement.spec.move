@@ -9,8 +9,10 @@ spec deadmkt::settlement {
     // ================================================================
 
     spec module {
-        invariant [global] exists<SettlementRegistry>(@deadmkt) ==>
-            global<SettlementRegistry>(@deadmkt).admin != @0x0;
+        // H1 (2026-07-06): the old "admin != @0x0" invariant is GONE BY
+        // DESIGN -- @0x0 is the keyburn sentinel; admin == @0x0 IS the
+        // burned state. This module has no transfer machinery, so only
+        // burn_admin ever changes the field.
 
         invariant [global] exists<SettlementRegistry>(@deadmkt) ==>
             exists<MarketStore>(@deadmkt);
