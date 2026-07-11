@@ -34,8 +34,21 @@ spec deadmkt::pool_config {
         invariant [global] exists<PoolConfig>(@deadmkt) ==>
             global<PoolConfig>(@deadmkt).num_pools >= 1;
 
-        invariant [global] exists<AdminConfig>(@deadmkt) ==>
-            global<AdminConfig>(@deadmkt).admin_address != @0x0;
+        // H1 (2026-07-06): the old "admin_address != @0x0" invariant is
+        // GONE BY DESIGN -- @0x0 is the keyburn sentinel; admin == @0x0 IS
+        // the burned state (propose_admin_transfer rejects @0x0 and
+        // confirm_admin_transfer asserts the admin is not the sentinel, so
+        // only burn_admin writes it).
+
+        // H7 spec pin: REPORT_WINDOW_BATCHES (K) floor. The ONE constant
+        // coupling report acceptance (settlement) and the burn quiet gate
+        // (exits) -- H7 lemma (c)'s partition rests on both reading this
+        // single value. Cap pinned after AOE5-M calibration.
+        invariant REPORT_WINDOW_BATCHES > 0;
+
+        // H6 spec pin: the settlement_max_age Exit-guarantee cap is itself
+        // positive and above the enforced floor (10).
+        invariant SETTLEMENT_MAX_AGE_CAP >= 10;
     }
 
     // ================================================================
@@ -59,20 +72,20 @@ spec deadmkt::pool_config {
         ensures exists<AdminConfig>(@deadmkt);
         ensures exists<HeartbeatRegistry>(@deadmkt);
 
-        // Default batch params: 10 = 4 + 3 + 1 + 2
-        ensures global<BatchParams>(@deadmkt).blocks_per_batch == 10;
-        ensures global<BatchParams>(@deadmkt).commit_blocks == 4;
-        ensures global<BatchParams>(@deadmkt).reveal_blocks == 3;
-        ensures global<BatchParams>(@deadmkt).match_blocks == 1;
-        ensures global<BatchParams>(@deadmkt).swap_blocks == 2;
+        // Default batch params (PC1, 2026-05-22): 20 = 6 + 8 + 2 + 4
+        ensures global<BatchParams>(@deadmkt).blocks_per_batch == 20;
+        ensures global<BatchParams>(@deadmkt).commit_blocks == 6;
+        ensures global<BatchParams>(@deadmkt).reveal_blocks == 8;
+        ensures global<BatchParams>(@deadmkt).match_blocks == 2;
+        ensures global<BatchParams>(@deadmkt).swap_blocks == 4;
         ensures global<BatchParams>(@deadmkt).commits_per_batch == 3;
-        ensures global<BatchParams>(@deadmkt).settlement_max_age == 10;   // R54
-        ensures global<BatchParams>(@deadmkt).rushed_grace_batches == 10; // R54
+        ensures global<BatchParams>(@deadmkt).settlement_max_age == 30;   // R54
+        ensures global<BatchParams>(@deadmkt).rushed_grace_batches == 30; // R54: == settlement_max_age
 
         ensures global<PoolConfig>(@deadmkt).num_pools == 1;
-        ensures global<PoolConfig>(@deadmkt).target_pool_size == 1300;
-        ensures global<PoolConfig>(@deadmkt).split_threshold == 1800;
-        ensures global<PoolConfig>(@deadmkt).merge_threshold == 800;
+        ensures global<PoolConfig>(@deadmkt).target_pool_size == 320;   // PC1
+        ensures global<PoolConfig>(@deadmkt).split_threshold == 440;    // PC1
+        ensures global<PoolConfig>(@deadmkt).merge_threshold == 200;    // PC1
         ensures global<PoolConfig>(@deadmkt).live_nft_count == 0;
         ensures global<PoolConfig>(@deadmkt).pending_new_num_pools == 0;
 
@@ -81,12 +94,12 @@ spec deadmkt::pool_config {
         ensures !exists<PendingParamUpdate>(deployer_addr);
         ensures global<BatchEpoch>(@deadmkt).anchor_batch_id == 0;
 
-        // Heartbeat defaults
-        ensures global<HeartbeatRegistry>(@deadmkt).timeout_batches == 50;
+        // Heartbeat defaults (PC1: timeout 50 -> 500)
+        ensures global<HeartbeatRegistry>(@deadmkt).timeout_batches == 500;
         ensures global<HeartbeatRegistry>(@deadmkt).recommended_interval == 10;
         ensures global<HeartbeatRegistry>(@deadmkt).sweep_cursor == 0;
         ensures global<HeartbeatRegistry>(@deadmkt).sweep_batch_size == 50;
-        // Invariant: timeout >= 2 * interval (50 >= 2 * 10)
+        // Invariant: timeout >= 2 * interval (500 >= 2 * 10)
     }
 
     // ================================================================
@@ -152,7 +165,7 @@ spec deadmkt::pool_config {
         aborts_if swap_blocks < 1 with std::error::invalid_argument(E_PHASE_TOO_SHORT);
         aborts_if commits_per_batch < 1 with std::error::invalid_argument(E_COMMITS_TOO_LOW);
         aborts_if settlement_max_age < 10 with std::error::invalid_argument(E_SETTLEMENT_AGE_TOO_LOW);
-        aborts_if rushed_grace_batches < 1 with std::error::invalid_argument(E_GRACE_TOO_LOW);
+        aborts_if rushed_grace_batches < settlement_max_age with std::error::invalid_argument(E_GRACE_TOO_LOW); // R54
 
         ensures exists<PendingParamUpdate>(admin_addr);
         ensures global<BatchParams>(@deadmkt) == old(global<BatchParams>(@deadmkt));

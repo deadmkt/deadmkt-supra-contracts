@@ -9,8 +9,10 @@ spec deadmkt::settlement {
     // ================================================================
 
     spec module {
-        invariant [global] exists<SettlementRegistry>(@deadmkt) ==>
-            global<SettlementRegistry>(@deadmkt).admin != @0x0;
+        // H1 (2026-07-06): the old "admin != @0x0" invariant is GONE BY
+        // DESIGN -- @0x0 is the keyburn sentinel; admin == @0x0 IS the
+        // burned state. This module has no transfer machinery, so only
+        // burn_admin ever changes the field.
 
         invariant [global] exists<SettlementRegistry>(@deadmkt) ==>
             exists<MarketStore>(@deadmkt);
@@ -53,7 +55,10 @@ spec deadmkt::settlement {
     // 2. Price crossing (buyer_price >= seller_price)
     // 3. Market pair active
     // 4. Batch staleness (current_batch <= batch_id + max_age)
-    // 5. Pool assignment match
+    // 5. NFT liveness (escrow::is_active -- both NFTs active/not burned; a
+    //    blocked NFT is allowed only within the enforcement grace window).
+    //    NOTE: pool_id is informational only -- recorded on the trade, NOT
+    //    verified against either NFT's hash-assigned pool.
     // 6. Duplicate match check (match_hash not already settled)
     // 7. Ed25519 signature verification (buyer)
     // 8. Ed25519 signature verification (seller)

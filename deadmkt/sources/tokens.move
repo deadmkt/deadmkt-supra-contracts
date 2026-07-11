@@ -1,6 +1,6 @@
 /// tokens.move -- Trippples Token System
 ///
-/// EMM, KAY, TEE token minting from SUPRA, VDRF-controlled minting
+/// EMM, KAY, TEE token minting from SUPRA, DVRF-controlled minting
 /// periods, triple burning for SUPRA redemption, private vault locking.
 ///
 /// Tokens are Supra Fungible Assets (FA), created via
@@ -24,7 +24,7 @@ module deadmkt::tokens {
     use supra_framework::coin;
     use supra_framework::supra_coin::SupraCoin;
     use supra_framework::object;
-    use supra_framework::fungible_asset::{Self, MintRef, BurnRef, Metadata};
+    use supra_framework::fungible_asset::{Self, FungibleAsset, MintRef, BurnRef, Metadata};
     use supra_framework::primary_fungible_store;
     use supra_framework::event;
 
@@ -36,12 +36,18 @@ module deadmkt::tokens {
     use deadmkt::nft;
 
     // ================================================================
+    // Friends -- enables exits::burn_trustee_nft to sweep escrow on burn
+    // ================================================================
+
+    friend deadmkt::exits;
+
+    // ================================================================
     // Constants
     // ================================================================
 
     // Global mint state enum
     const STATE_AWAITING_TRIGGER: u8 = 0;
-    const STATE_VDRF_PENDING: u8 = 1;
+    const STATE_DVRF_PENDING: u8 = 1;
     const STATE_OPEN: u8 = 2;
     const STATE_BLOCKED: u8 = 3;
 
@@ -64,7 +70,7 @@ module deadmkt::tokens {
     // Timing defaults (configurable via MintConfig -- see update_mint_config)
     // Production values. Use update_mint_config for testnet tuning.
     const DEFAULT_FIRST_MINT_HOLD_SECS: u64 = 691200;   // 8 days
-    const DEFAULT_VDRF_TIMEOUT_BLOCKS: u64 = 100;
+    const DEFAULT_DVRF_TIMEOUT_BLOCKS: u64 = 100;
     const DEFAULT_BLOCK_BASE_DURATION_SECS: u64 = 518400; // 6 days
     const DEFAULT_ROTATION_HOUR_STEP: u64 = 10800;        // 3 hours
 
@@ -88,13 +94,13 @@ module deadmkt::tokens {
     const E_ZERO_AMOUNT: u64 = 4;
     const E_NOT_REGISTERED: u64 = 5;
     const E_HAS_PENDING_MINT: u64 = 6;
-    const E_IS_VDRF_TRIGGER: u64 = 7;
-    const E_VDRF_PENDING: u64 = 8;
+    const E_IS_DVRF_TRIGGER: u64 = 7;
+    const E_DVRF_PENDING: u64 = 8;
     const E_MINTING_BLOCKED: u64 = 9;
     const E_NO_MINT_STATE: u64 = 10;
     const E_NO_PENDING_MINT: u64 = 11;
     const E_HOLD_PERIOD_ACTIVE: u64 = 12;
-    const E_NOT_VDRF_PENDING: u64 = 13;
+    const E_NOT_DVRF_PENDING: u64 = 13;
     const E_NOT_TRIGGER_MINTER: u64 = 14;
     const E_TIMEOUT_NOT_REACHED: u64 = 15;
     const E_INSUFFICIENT_PENDING_ESCROW: u64 = 16;
@@ -111,7 +117,22 @@ module deadmkt::tokens {
     const E_HAS_ACTIVE_LOCKS: u64 = 27;
     const E_NOT_ADMIN: u64 = 28;
     const E_ALREADY_INITIALIZED: u64 = 29;
-    const E_VRF_NOT_INITIALIZED: u64 = 30;
+    const E_DVRF_NOT_INITIALIZED: u64 = 30;
+    const E_AMOUNT_BELOW_TRADE_MIN: u64 = 31;
+    const E_DUST_TOO_LARGE: u64 = 32;
+    const E_SELF_DONATE: u64 = 33;
+    const E_SUPRA_OVERFLOW: u64 = 34;  // H5/F6: exit-path conversion exceeds u64 SUPRA
+    const E_LOCK_CAP_EXCEEDED: u64 = 35;   // H6: max_lock_duration above the hard cap
+    const E_HOLD_EXCEEDS_UNREGISTERED_GRACE: u64 = 36; // H6: first_mint_hold > UNREGISTERED_GRACE
+
+    // F6/H7 lemma f: u64 ceiling for exit-path u128 intermediates.
+    const U64_MAX_U128: u128 = 18446744073709551615;
+
+    /// H6: hard cap on max_lock_duration_secs -- an EXIT-GUARANTEE parameter
+    /// (H4/F4): it bounds the worst-case self-imposed exit delay and janitor
+    /// latency, because the burn path WAITS OUT unexpired locks rather than
+    /// breaking them. PLACEHOLDER 180 days pending user calibration at AOE6.
+    const MAX_LOCK_DURATION_CAP_SECS: u64 = 15_552_000;
 
     // ================================================================
     // Resources
@@ -194,10 +215,10 @@ module deadmkt::tokens {
     /// Deployed with production defaults, adjusted for testnet via update_mint_config.
     struct MintConfig has key {
         first_mint_hold_secs: u64,
-        vdrf_timeout_blocks: u64,
+        dvrf_timeout_blocks: u64,
         block_base_duration_secs: u64,
         rotation_hour_step: u64,
-        vdrf_enabled: bool,
+        dvrf_enabled: bool,
     }
 
     /// Individual lock record.
@@ -214,15 +235,15 @@ module deadmkt::tokens {
     }
 
     // ================================================================
-    // dVRF V3 -- Permit-based capability for Supra VRF requests
+    // dVRF V3 -- Permit-based capability for Supra dVRF requests
     // ================================================================
 
-    /// Module identifier for the VRF permit (used as type parameter).
-    struct DeadMKTVrf has store {}
+    /// Module identifier for the dVRF permit (used as type parameter).
+    struct DeadMKTDvrf has store {}
 
-    /// Stores the VRF permit capability. Created once via init_vrf().
-    struct VrfPermitCap has key {
-        permit: SupraVRFPermit<DeadMKTVrf>,
+    /// Stores the dVRF permit capability. Created once via init_dvrf().
+    struct DvrfPermitCap has key {
+        permit: SupraVRFPermit<DeadMKTDvrf>,
     }
 
     // ================================================================
@@ -243,7 +264,7 @@ module deadmkt::tokens {
     }
 
     #[event]
-    struct VdrfTriggered has drop, store {
+    struct DvrfTriggered has drop, store {
         trigger_address: address,
         supra_committed: u64,
         m_amount: u64,
@@ -253,7 +274,7 @@ module deadmkt::tokens {
     }
 
     #[event]
-    struct VdrfPeriodSet has drop, store {
+    struct DvrfPeriodSet has drop, store {
         roll_result: u64,
         hold_duration_secs: u64,
         period_end: u64,
@@ -274,9 +295,17 @@ module deadmkt::tokens {
     struct MintRefunded has drop, store {
         refund_address: address,
         supra_amount: u64,
-        reason: u8, // 0 = roll_7, 1 = vdrf_timeout_by_trigger, 2 = vdrf_expired_permissionless
+        // 0 = roll_7, 1 = dvrf_timeout_by_trigger, 2 = dvrf_expired_permissionless,
+        // 3 = resolve_inactive (H4: personal pending mint refunded to the trustee)
+        reason: u8,
         timestamp: u64,
     }
+
+    // MintRefunded reason values (see field comment above).
+    const REFUND_REASON_ROLL_7: u8 = 0;
+    const REFUND_REASON_DVRF_TIMEOUT_BY_TRIGGER: u8 = 1;
+    const REFUND_REASON_DVRF_EXPIRED_PERMISSIONLESS: u8 = 2;
+    const REFUND_REASON_RESOLVE_INACTIVE: u8 = 3;
 
     #[event]
     struct MintClaimed has drop, store {
@@ -287,11 +316,43 @@ module deadmkt::tokens {
         timestamp: u64,
     }
 
+    // C-NO-PT-WD (2026-05-19): four-way burn reason tag. Lets consumers
+    // (indexer, dashboard, AI trader) distinguish gas top-ups from
+    // profit takeouts from exits without address-comparison heuristics.
+    // Document the mapping wherever this event is consumed.
+    const BURN_REASON_FROM_ESCROW: u8 = 0;      // gas top-up; SUPRA returns to escrow
+    const BURN_REASON_PROFIT_TAKEOUT: u8 = 1;   // profit takeout; SUPRA to the recipient (payout)
+    const BURN_REASON_RUSHED_WITHDRAWAL: u8 = 2; // emergency exit; SUPRA to the recipient (payout)
+    const BURN_REASON_CLAIM_ALL: u8 = 3;        // end-of-life exit; SUPRA to the recipient (payout)
+    // 4 RETIRED at H5 (was BURN_REASON_BURN_EXIT): the terminal burn's
+    // full-remainder conversion emits ExitConversionExecuted (per-token
+    // amounts) instead of MktBurned. Value reserved -- do not reuse.
+
     #[event]
     struct MktBurned has drop, store {
         burner_address: address,
+        recipient_address: address,  // who receives the SUPRA (trustee, or the payout recipient)
         amount_each: u64,
         supra_returned: u64,
+        timestamp: u64,
+        // 0=from_escrow, 1=profit_takeout, 2=rushed_withdrawal,
+        // 3=claim_all, 4=burn_exit. See BURN_REASON_* consts.
+        reason: u8,
+    }
+
+    #[event]
+    /// H5: emitted by the terminal burn's full-remainder conversion (one
+    /// per burn with a nonzero remainder). Replaces MktBurned reason=4 --
+    /// per-token amounts are first-class because the remainder may be
+    /// imbalanced.
+    struct ExitConversionExecuted has drop, store {
+        nft_id: u64,
+        trustee: address,
+        recipient: address,          // payout (trustee path) or trustee (fallback)
+        emm_burned: u64,
+        kay_burned: u64,
+        tee_burned: u64,
+        supra_paid: u64,
         timestamp: u64,
     }
 
@@ -315,6 +376,26 @@ module deadmkt::tokens {
         trustee_address: address,
         symbol: u8,
         amount: u64,
+        timestamp: u64,
+    }
+
+    #[event]
+    struct DustDonated has drop, store {
+        from_address: address,
+        to_nft_id: u64,
+        token_metadata: address,
+        amount: u64,
+        timestamp: u64,
+    }
+
+    #[event]
+    struct MintConfigUpdated has drop, store {
+        updated_by: address,
+        first_mint_hold_secs: u64,
+        dvrf_timeout_blocks: u64,
+        block_base_duration_secs: u64,
+        rotation_hour_step: u64,
+        dvrf_enabled: bool,
         timestamp: u64,
     }
 
@@ -424,44 +505,57 @@ module deadmkt::tokens {
             circulating_t: 0,
         });
 
-        // LockConfig defaults
+        // LockConfig defaults. H6: floors fire at BOTH init and update.
+        assert!(2592000 <= MAX_LOCK_DURATION_CAP_SECS,
+            error::invalid_argument(E_LOCK_CAP_EXCEEDED));
         move_to(deployer, LockConfig {
             min_lock_duration_secs: 3600,      // 1 hour
             max_lock_duration_secs: 2592000,   // 30 days
         });
 
-        // MintConfig -- production defaults
+        // MintConfig -- production defaults. H6: the cross-module relational
+        // floor (first_mint_hold <= UNREGISTERED_GRACE) validated at init too.
+        assert!(DEFAULT_FIRST_MINT_HOLD_SECS <= nft::get_unregistered_grace_secs(),
+            error::invalid_argument(E_HOLD_EXCEEDS_UNREGISTERED_GRACE));
         move_to(deployer, MintConfig {
             first_mint_hold_secs: DEFAULT_FIRST_MINT_HOLD_SECS,
-            vdrf_timeout_blocks: DEFAULT_VDRF_TIMEOUT_BLOCKS,
+            dvrf_timeout_blocks: DEFAULT_DVRF_TIMEOUT_BLOCKS,
             block_base_duration_secs: DEFAULT_BLOCK_BASE_DURATION_SECS,
             rotation_hour_step: DEFAULT_ROTATION_HOUR_STEP,
-            vdrf_enabled: false,
+            dvrf_enabled: false,
         });
+
+        // ESC-1: hand escrow the canonical EMM/KAY/TEE metadata addresses so its
+        // deposit allow-list keeps known_tokens restricted to the protocol tokens.
+        escrow::register_protocol_tokens(emm_metadata_addr, kay_metadata_addr, tee_metadata_addr);
     }
 
     // ================================================================
-    // init_vrf -- one-time setup for dVRF V3 permit
+    // init_dvrf -- one-time setup for dVRF V3 permit
     //
     // Call after deploy + wallet whitelisting:
     //   1. deposit::whitelist_client_address(admin, max_txn_fee)
     //   2. Deploy contract
-    //   3. init_vrf(admin)
+    //   3. init_dvrf(admin)
     //   4. deposit::deposit_fund_v2(admin, @deadmkt, amount)
-    //   5. update_mint_config(..., vdrf_enabled: true)
+    //   5. update_mint_config(..., dvrf_enabled: true)
+    //
+    // NB: the framework helper is still named `deposit::init_vrf_module`
+    // -- it's an upstream Supra API we can't rename. Our entry function
+    // calls it but exposes the dVRF-consistent name to operators.
     // ================================================================
 
-    public entry fun init_vrf(
+    public entry fun init_dvrf(
         admin: &signer,
     ) {
         let admin_addr = signer::address_of(admin);
         assert!(admin_addr == pool_config::get_admin(),
             error::permission_denied(E_NOT_ADMIN));
-        assert!(!exists<VrfPermitCap>(@deadmkt),
+        assert!(!exists<DvrfPermitCap>(@deadmkt),
             error::already_exists(E_ALREADY_INITIALIZED));
 
-        let permit = deposit::init_vrf_module<DeadMKTVrf>(admin);
-        move_to(admin, VrfPermitCap { permit });
+        let permit = deposit::init_vrf_module<DeadMKTDvrf>(admin);
+        move_to(admin, DvrfPermitCap { permit });
     }
 
     // ================================================================
@@ -488,6 +582,14 @@ module deadmkt::tokens {
             3 * spread <= min_val,
             error::invalid_argument(E_DELTA_RATIO_LIMIT_EXCEEDED)
         );
+
+        // Each token amount must meet the global trade minimum.
+        // Prevents minting dust that can't be traded or burned.
+        let min_trade = pool_config::get_min_trade_quantity();
+        if (min_trade > 0) {
+            assert!(min_val >= min_trade,
+                error::invalid_argument(E_AMOUNT_BELOW_TRADE_MIN));
+        };
     }
 
     fun sort_three(a: u64, b: u64, c: u64): (u64, u64, u64) {
@@ -539,6 +641,18 @@ module deadmkt::tokens {
         };
     }
 
+    /// Burns a FungibleAsset directly using the appropriate burn ref.
+    fun fa_burn(fa: FungibleAsset, symbol: u8) acquires TokenCaps {
+        let caps = borrow_global<TokenCaps>(@deadmkt);
+        if (symbol == SYMBOL_EMM) {
+            fungible_asset::burn(&caps.emm_burn_ref, fa);
+        } else if (symbol == SYMBOL_KAY) {
+            fungible_asset::burn(&caps.kay_burn_ref, fa);
+        } else {
+            fungible_asset::burn(&caps.tee_burn_ref, fa);
+        };
+    }
+
     /// Burns FA tokens from the given signer's primary store.
     fun fa_burn_from(caller: &signer, symbol: u8, amount: u64) acquires TokenCaps {
         let caps = borrow_global<TokenCaps>(@deadmkt);
@@ -566,23 +680,40 @@ module deadmkt::tokens {
         m_amount: u64,
         k_amount: u64,
         t_amount: u64,
-    ) acquires GlobalMintState, NftMintState, PendingMintEscrow, MintConfig, VrfPermitCap {
+    ) acquires GlobalMintState, NftMintState, PendingMintEscrow, MintConfig, DvrfPermitCap, Treasury, TokenCaps {
         let caller_addr = signer::address_of(caller);
+        let now = timestamp::now_seconds();
 
         assert!(escrow::is_registered(caller_addr),
             error::permission_denied(E_NOT_REGISTERED));
 
+        // If caller has an existing pending mint, auto-claim it if the hold
+        // period has expired. This prevents the "double hold" problem where
+        // a missed claim window forces a full new hold period.
+        // If hold is still active, abort -- you must wait.
         if (exists<NftMintState>(caller_addr)) {
-            let nft_state = borrow_global<NftMintState>(caller_addr);
-            assert!(!option::is_some(&nft_state.pending_mint),
-                error::invalid_state(E_HAS_PENDING_MINT));
+            // Copy pending out in its own scope to release the immutable borrow
+            // before inline_claim takes a mutable borrow.
+            let maybe_pending = {
+                let nft_state = borrow_global<NftMintState>(caller_addr);
+                if (option::is_some(&nft_state.pending_mint)) {
+                    option::some(*option::borrow(&nft_state.pending_mint))
+                } else {
+                    option::none()
+                }
+            };
+            if (option::is_some(&maybe_pending)) {
+                let pending = option::extract(&mut maybe_pending);
+                assert!(now >= pending.claimable_at,
+                    error::invalid_state(E_HAS_PENDING_MINT));
+                inline_claim(caller, caller_addr, pending);
+            };
         };
 
         validate_amounts(m_amount, k_amount, t_amount);
 
         let total = m_amount + k_amount + t_amount;
         let supra_cost = total * SUPRA_PER_TOKEN_UNIT;
-        let now = timestamp::now_seconds();
 
         let is_first_mint = !exists<NftMintState>(caller_addr) ||
             !borrow_global<NftMintState>(caller_addr).first_mint_completed;
@@ -618,9 +749,9 @@ module deadmkt::tokens {
                 is_first_mint: true, timestamp: now,
             });
         } else {
-            assert!(!(gs.state == STATE_VDRF_PENDING &&
+            assert!(!(gs.state == STATE_DVRF_PENDING &&
                 gs.pending_trigger_address == caller_addr),
-                error::invalid_state(E_IS_VDRF_TRIGGER));
+                error::invalid_state(E_IS_DVRF_TRIGGER));
 
             resolve_expired_state(gs);
 
@@ -628,7 +759,7 @@ module deadmkt::tokens {
                 let pending_escrow = borrow_global<PendingMintEscrow>(@deadmkt);
                 coin::transfer<SupraCoin>(caller, pending_escrow.addr, supra_cost);
 
-                gs.state = STATE_VDRF_PENDING;
+                gs.state = STATE_DVRF_PENDING;
                 gs.pending_trigger_address = caller_addr;
                 gs.pending_trigger_supra = supra_cost;
                 gs.pending_trigger_m = m_amount;
@@ -636,30 +767,33 @@ module deadmkt::tokens {
                 gs.pending_trigger_t = t_amount;
                 gs.pending_since = block::get_current_block_height();
 
-                event::emit(VdrfTriggered {
-                    trigger_address: caller_addr,
-                    supra_committed: supra_cost,
-                    m_amount, k_amount, t_amount,
-                    timestamp: now,
-                });
-
                 // dVRF V3: if enabled, request random number via permit.
-                // If not enabled, state stays VDRF_PENDING for admin_trigger_roll.
+                // If not enabled, state stays DVRF_PENDING for admin_trigger_roll.
                 let mint_config = borrow_global<MintConfig>(@deadmkt);
-                if (mint_config.vdrf_enabled) {
-                    assert!(exists<VrfPermitCap>(@deadmkt),
-                        error::not_found(E_VRF_NOT_INITIALIZED));
-                    let permit = &borrow_global<VrfPermitCap>(@deadmkt).permit;
-                    supra_vrf::rng_request_v2<DeadMKTVrf>(
+                if (mint_config.dvrf_enabled) {
+                    assert!(exists<DvrfPermitCap>(@deadmkt),
+                        error::not_found(E_DVRF_NOT_INITIALIZED));
+                    let permit = &borrow_global<DvrfPermitCap>(@deadmkt).permit;
+                    supra_vrf::rng_request_v2<DeadMKTDvrf>(
                         permit,
-                        string::utf8(b"vdrf_callback"),
+                        string::utf8(b"dvrf_callback"),
                         1,                    // 1 random number
                         gs.rotation_index,    // client seed
                         1,                    // 1 block confirmation
                     );
                 };
-                // If !vdrf_enabled, admin resolves with admin_trigger_roll.
-                // State stays VDRF_PENDING until resolved.
+                // If !dvrf_enabled, admin resolves with admin_trigger_roll.
+                // State stays DVRF_PENDING until resolved.
+
+                // F8-FIX: emitted AFTER the permit assert + external dVRF
+                // call -- aborts roll back events, so emitting before a
+                // fallible call is dead observability on the failure path.
+                event::emit(DvrfTriggered {
+                    trigger_address: caller_addr,
+                    supra_committed: supra_cost,
+                    m_amount, k_amount, t_amount,
+                    timestamp: now,
+                });
             } else if (gs.state == STATE_OPEN) {
                 let hold_duration = gs.current_hold_duration;
                 let claimable_at = now + hold_duration;
@@ -678,8 +812,8 @@ module deadmkt::tokens {
                     hold_duration, claimable_at,
                     is_first_mint: false, timestamp: now,
                 });
-            } else if (gs.state == STATE_VDRF_PENDING) {
-                abort error::invalid_state(E_VDRF_PENDING)
+            } else if (gs.state == STATE_DVRF_PENDING) {
+                abort error::invalid_state(E_DVRF_PENDING)
             } else {
                 abort error::invalid_state(E_MINTING_BLOCKED)
             };
@@ -695,7 +829,7 @@ module deadmkt::tokens {
     ) acquires GlobalMintState, NftMintState, PendingMintEscrow, MintConfig {
         let gs = borrow_global_mut<GlobalMintState>(@deadmkt);
 
-        if (gs.state != STATE_VDRF_PENDING) {
+        if (gs.state != STATE_DVRF_PENDING) {
             return
         };
 
@@ -736,7 +870,7 @@ module deadmkt::tokens {
             let nft_state = borrow_global_mut<NftMintState>(trigger_addr);
             nft_state.pending_mint = option::some(pending);
 
-            event::emit(VdrfPeriodSet {
+            event::emit(DvrfPeriodSet {
                 roll_result: roll,
                 hold_duration_secs: hold_duration,
                 period_end,
@@ -793,7 +927,7 @@ module deadmkt::tokens {
     }
 
     // ================================================================
-    // vdrf_callback
+    // dvrf_callback
     //
     // Entry point for Supra dVRF V3 to call asynchronously.
     // Signature matches Supra's expected callback format exactly.
@@ -803,7 +937,7 @@ module deadmkt::tokens {
     // and from the dVRF network -- prevents fake callbacks.
     // ================================================================
 
-    public entry fun vdrf_callback(
+    public entry fun dvrf_callback(
         nonce: u64,
         message: vector<u8>,
         signature: vector<u8>,
@@ -824,13 +958,13 @@ module deadmkt::tokens {
     // ================================================================
     // admin_trigger_roll
     //
-    // Testnet fallback: admin manually resolves VDRF_PENDING state
-    // with a hash-based pseudo-random roll. Used before VDRF whitelisting.
+    // Testnet fallback: admin manually resolves DVRF_PENDING state
+    // with a hash-based pseudo-random roll. Used before DVRF whitelisting.
     //
     // Roll is derived from: hash(block_height, rotation_index, timestamp)
     // This is NOT cryptographically secure -- testnet only.
     //
-    // After VDRF whitelisting, set vdrf_enabled = true via
+    // After DVRF whitelisting, set dvrf_enabled = true via
     // update_mint_config and this function becomes unnecessary.
     // ================================================================
 
@@ -842,8 +976,8 @@ module deadmkt::tokens {
             error::permission_denied(E_NOT_ADMIN));
 
         let gs = borrow_global<GlobalMintState>(@deadmkt);
-        assert!(gs.state == STATE_VDRF_PENDING,
-            error::invalid_state(E_NOT_VDRF_PENDING));
+        assert!(gs.state == STATE_DVRF_PENDING,
+            error::invalid_state(E_NOT_DVRF_PENDING));
 
         // Hash-based pseudo-random: hash(block_height + rotation_index + timestamp)
         let block_h = block::get_current_block_height();
@@ -871,83 +1005,37 @@ module deadmkt::tokens {
         caller: &signer,
     ) acquires GlobalMintState, PendingMintEscrow, MintConfig {
         let caller_addr = signer::address_of(caller);
-        let gs = borrow_global_mut<GlobalMintState>(@deadmkt);
-
-        assert!(gs.state == STATE_VDRF_PENDING,
-            error::invalid_state(E_NOT_VDRF_PENDING));
-        assert!(gs.pending_trigger_address == caller_addr,
-            error::permission_denied(E_NOT_TRIGGER_MINTER));
-        let mint_config = borrow_global<MintConfig>(@deadmkt);
-        assert!(block::get_current_block_height() >= gs.pending_since + mint_config.vdrf_timeout_blocks,
-            error::invalid_state(E_TIMEOUT_NOT_REACHED));
-
-        let trigger_supra = gs.pending_trigger_supra;
-        let now = timestamp::now_seconds();
-
-        let pending_escrow = borrow_global<PendingMintEscrow>(@deadmkt);
-        assert!(
-            coin::balance<SupraCoin>(pending_escrow.addr) >= trigger_supra,
-            error::invalid_state(E_INSUFFICIENT_PENDING_ESCROW)
-        );
-        let escrow_signer =
-            account::create_signer_with_capability(&pending_escrow.signer_cap);
-        coin::transfer<SupraCoin>(&escrow_signer, caller_addr, trigger_supra);
-
-        gs.state = STATE_AWAITING_TRIGGER;
-        gs.pending_trigger_address = @0x0;
-        gs.pending_trigger_supra = 0;
-        gs.pending_trigger_m = 0;
-        gs.pending_trigger_k = 0;
-        gs.pending_trigger_t = 0;
-
-        event::emit(MintRefunded {
-            refund_address: caller_addr,
-            supra_amount: trigger_supra,
-            reason: 1,
-            timestamp: now,
-        });
+        {
+            let gs = borrow_global<GlobalMintState>(@deadmkt);
+            assert!(gs.state == STATE_DVRF_PENDING,
+                error::invalid_state(E_NOT_DVRF_PENDING));
+            assert!(gs.pending_trigger_address == caller_addr,
+                error::permission_denied(E_NOT_TRIGGER_MINTER));
+        };
+        unwind_dvrf_trigger(REFUND_REASON_DVRF_TIMEOUT_BY_TRIGGER);
     }
 
-    // ================================================================
-    // cancel_expired_vdrf
-    //
-    // Permissionless cleanup: anyone can call this to unblock the
-    // minting system when a VDRF callback has not arrived in time.
-    //
-    // Why permissionless:
-    //   When global state is VDRF_PENDING, ALL second+ mints are
-    //   blocked for every user on the network. If the trigger trustee
-    //   is offline or out of gas, nobody can cancel and the entire
-    //   minting system is frozen. This function lets any participant
-    //   (or an automated monitor) clean up the stuck state.
-    //
-    // Safety:
-    //   - Only callable when state == VDRF_PENDING (no-op otherwise)
-    //   - Only callable after vdrf_timeout_blocks have passed
-    //   - SUPRA is refunded to the original trigger trustee, not the caller
-    //   - No trust required: the timeout proves the VRF failed
-    //
-    // The caller pays gas. The trigger trustee gets their SUPRA back.
-    // Global state resets to AWAITING_TRIGGER so minting resumes.
-    // ================================================================
-
-    public entry fun cancel_expired_vdrf(
-        _caller: &signer,
-    ) acquires GlobalMintState, PendingMintEscrow, MintConfig {
+    /// Shared dVRF-trigger unwind: timeout check, refund the committed SUPRA
+    /// to the trigger trustee (never the caller), reset global state to
+    /// AWAITING_TRIGGER. Used by cancel_pending_mint, cancel_expired_dvrf and
+    /// the H4 resolve path. Returns (trigger_addr, refunded_amount).
+    fun unwind_dvrf_trigger(reason: u8): (address, u64)
+        acquires GlobalMintState, PendingMintEscrow, MintConfig
+    {
         let gs = borrow_global_mut<GlobalMintState>(@deadmkt);
+        assert!(gs.state == STATE_DVRF_PENDING,
+            error::invalid_state(E_NOT_DVRF_PENDING));
 
-        assert!(gs.state == STATE_VDRF_PENDING,
-            error::invalid_state(E_NOT_VDRF_PENDING));
-
+        // Never break an in-flight dVRF request -- the timeout proves the
+        // callback failed. All callers inherit this bound.
         let mint_config = borrow_global<MintConfig>(@deadmkt);
-        assert!(block::get_current_block_height() >= gs.pending_since + mint_config.vdrf_timeout_blocks,
+        assert!(block::get_current_block_height() >= gs.pending_since + mint_config.dvrf_timeout_blocks,
             error::invalid_state(E_TIMEOUT_NOT_REACHED));
 
         let trigger_addr = gs.pending_trigger_address;
         let trigger_supra = gs.pending_trigger_supra;
         let now = timestamp::now_seconds();
 
-        // Refund SUPRA to original trigger trustee (not caller)
         let pending_escrow = borrow_global<PendingMintEscrow>(@deadmkt);
         assert!(
             coin::balance<SupraCoin>(pending_escrow.addr) >= trigger_supra,
@@ -957,7 +1045,6 @@ module deadmkt::tokens {
             account::create_signer_with_capability(&pending_escrow.signer_cap);
         coin::transfer<SupraCoin>(&escrow_signer, trigger_addr, trigger_supra);
 
-        // Reset global state so minting resumes for everyone
         gs.state = STATE_AWAITING_TRIGGER;
         gs.pending_trigger_address = @0x0;
         gs.pending_trigger_supra = 0;
@@ -968,9 +1055,165 @@ module deadmkt::tokens {
         event::emit(MintRefunded {
             refund_address: trigger_addr,
             supra_amount: trigger_supra,
-            reason: 2,
+            reason,
             timestamp: now,
         });
+
+        (trigger_addr, trigger_supra)
+    }
+
+    // ================================================================
+    // cancel_expired_dvrf
+    //
+    // Permissionless cleanup: anyone can call this to unblock the
+    // minting system when a DVRF callback has not arrived in time.
+    //
+    // Why permissionless:
+    //   When global state is DVRF_PENDING, ALL second+ mints are
+    //   blocked for every user on the network. If the trigger trustee
+    //   is offline or out of gas, nobody can cancel and the entire
+    //   minting system is frozen. This function lets any participant
+    //   (or an automated monitor) clean up the stuck state.
+    //
+    // Safety:
+    //   - Only callable when state == DVRF_PENDING (no-op otherwise)
+    //   - Only callable after dvrf_timeout_blocks have passed
+    //   - SUPRA is refunded to the original trigger trustee, not the caller
+    //   - No trust required: the timeout proves the dVRF failed
+    //
+    // The caller pays gas. The trigger trustee gets their SUPRA back.
+    // Global state resets to AWAITING_TRIGGER so minting resumes.
+    // ================================================================
+
+    public entry fun cancel_expired_dvrf(
+        _caller: &signer,
+    ) acquires GlobalMintState, PendingMintEscrow, MintConfig {
+        unwind_dvrf_trigger(REFUND_REASON_DVRF_EXPIRED_PERMISSIONLESS);
+    }
+
+    // ================================================================
+    // H4: resolve helpers -- friend fns for exits::resolve_inactive
+    //
+    // Permissionless dead-trustee cleanup under the anti-theft rule: every
+    // refund is forced to the trustee address, never the caller. The exits
+    // orchestrator gates all of these on is_abandoned(nft_id).
+    // ================================================================
+
+    /// Clear an abandoned trustee's personal PendingMint and refund its
+    /// SUPRA backing from PendingMintEscrow to the TRUSTEE wallet (the
+    /// claim-style resolution needs the trustee's signer for escrow::deposit,
+    /// so refund is the only total path for the dead). Returns the amount.
+    public(friend) fun refund_pending_mint_for_resolve(trustee_addr: address): u64
+        acquires NftMintState, PendingMintEscrow
+    {
+        assert!(exists<NftMintState>(trustee_addr),
+            error::not_found(E_NO_MINT_STATE));
+        let nft_state = borrow_global_mut<NftMintState>(trustee_addr);
+        assert!(option::is_some(&nft_state.pending_mint),
+            error::not_found(E_NO_PENDING_MINT));
+        let pending = option::extract(&mut nft_state.pending_mint);
+
+        let pending_escrow = borrow_global<PendingMintEscrow>(@deadmkt);
+        assert!(
+            coin::balance<SupraCoin>(pending_escrow.addr) >= pending.supra_cost,
+            error::invalid_state(E_INSUFFICIENT_PENDING_ESCROW)
+        );
+        let escrow_signer =
+            account::create_signer_with_capability(&pending_escrow.signer_cap);
+        coin::transfer<SupraCoin>(&escrow_signer, trustee_addr, pending.supra_cost);
+
+        event::emit(MintRefunded {
+            refund_address: trustee_addr,
+            supra_amount: pending.supra_cost,
+            reason: REFUND_REASON_RESOLVE_INACTIVE,
+            timestamp: timestamp::now_seconds(),
+        });
+
+        pending.supra_cost
+    }
+
+    /// Clear the global dVRF trigger held by an abandoned trustee. Same
+    /// timeout bound + trustee-refund semantics as cancel_expired_dvrf;
+    /// additionally asserts the trigger IS the address being resolved.
+    /// Returns the refunded amount.
+    public(friend) fun cancel_dvrf_trigger_for_resolve(trustee_addr: address): u64
+        acquires GlobalMintState, PendingMintEscrow, MintConfig
+    {
+        {
+            let gs = borrow_global<GlobalMintState>(@deadmkt);
+            assert!(gs.state == STATE_DVRF_PENDING,
+                error::invalid_state(E_NOT_DVRF_PENDING));
+            assert!(gs.pending_trigger_address == trustee_addr,
+                error::permission_denied(E_NOT_TRIGGER_MINTER));
+        };
+        let (_, amount) = unwind_dvrf_trigger(REFUND_REASON_DVRF_EXPIRED_PERMISSIONLESS);
+        amount
+    }
+
+    /// Unlock every EXPIRED-but-unclaimed lock of an abandoned trustee back
+    /// into their escrow (the dead-trustee half of unlock_to_escrow, no
+    /// signer). UNEXPIRED locks are deliberately left alone -- the F4
+    /// wait-out: a lock is a public market supply signal and is never broken,
+    /// not even for the dead. Returns the total token units unlocked.
+    public(friend) fun unlock_expired_for_resolve(trustee_addr: address): u64
+        acquires TokenVault, TokenCaps, LockVault
+    {
+        assert!(exists<TokenVault>(trustee_addr), error::not_found(E_NO_VAULT));
+        let now = timestamp::now_seconds();
+        let total_unlocked = 0;
+
+        let token_vault = borrow_global_mut<TokenVault>(trustee_addr);
+        let len = vector::length(&token_vault.locks);
+        let i = 0;
+        while (i < len) {
+            let lock = vector::borrow_mut(&mut token_vault.locks, i);
+            // Same expiry comparator as unlock_to_escrow (claimable AT the
+            // boundary instant) -- the two paths must agree on "expired".
+            if (!lock.claimed && now >= lock.minimum_unlock_at) {
+                let symbol = lock.symbol;
+                let amount = lock.amount;
+                lock.claimed = true;
+
+                let caps = borrow_global<TokenCaps>(@deadmkt);
+                let lock_vault = borrow_global<LockVault>(@deadmkt);
+                let meta_addr = if (symbol == SYMBOL_EMM) { caps.emm_metadata_addr }
+                    else if (symbol == SYMBOL_KAY) { caps.kay_metadata_addr }
+                    else { caps.tee_metadata_addr };
+                let meta_obj = object::address_to_object<Metadata>(meta_addr);
+                let vault_signer = account::create_signer_with_capability(&lock_vault.signer_cap);
+                let fa = primary_fungible_store::withdraw(&vault_signer, meta_obj, amount);
+
+                escrow::credit_escrow(trustee_addr, meta_addr, fa);
+
+                event::emit(TokenUnlocked {
+                    trustee_address: trustee_addr,
+                    symbol, amount,
+                    timestamp: now,
+                });
+
+                total_unlocked = total_unlocked + amount;
+            };
+            i = i + 1;
+        };
+
+        total_unlocked
+    }
+
+    /// H4: destroy the per-member mint-state resource at terminal burn.
+    /// Removes the resource that would otherwise enable burned-address dVRF
+    /// interactions (process_roll aborts E_NO_MINT_STATE on the destroyed
+    /// address). Side effect ACCEPTED (F7 relief valve): a re-mint at the
+    /// same address reads as a first mint again and skips dVRF.
+    public(friend) fun destroy_mint_state_for_exit(trustee_addr: address)
+        acquires NftMintState
+    {
+        if (exists<NftMintState>(trustee_addr)) {
+            let NftMintState { first_mint_completed: _, pending_mint } =
+                move_from<NftMintState>(trustee_addr);
+            // The burn gate (assert_no_pending_state) runs before this.
+            assert!(option::is_none(&pending_mint),
+                error::invalid_state(E_HAS_PENDING_MINT));
+        };
     }
 
     // ================================================================
@@ -996,6 +1239,20 @@ module deadmkt::tokens {
         assert!(now >= pending.claimable_at,
             error::invalid_state(E_HOLD_PERIOD_ACTIVE));
 
+        inline_claim(caller, caller_addr, pending);
+    }
+
+    // ================================================================
+    // inline_claim (internal helper)
+    // ================================================================
+
+    /// Shared claim logic used by both claim_mint and auto-claim in request_mint.
+    /// Transfers SUPRA to treasury, mints tokens to escrow, clears pending state.
+    fun inline_claim(
+        caller: &signer,
+        caller_addr: address,
+        pending: PendingMint,
+    ) acquires PendingMintEscrow, Treasury, GlobalMintState, TokenCaps, NftMintState {
         // Move SUPRA: PendingMintEscrow -> Treasury
         let pending_escrow = borrow_global<PendingMintEscrow>(@deadmkt);
         assert!(
@@ -1007,10 +1264,23 @@ module deadmkt::tokens {
         let treasury = borrow_global<Treasury>(@deadmkt);
         coin::transfer<SupraCoin>(&escrow_signer, treasury.addr, pending.supra_cost);
 
-        // Mint FA tokens to caller's primary store
+        // C1: Mint FA tokens to caller's primary store, then deposit into escrow.
+        // Tokens exist in the wallet only within this transaction -- never
+        // observable externally. The deposit() call also sets last_activity_at
+        // on-chain, reactivating inactive NFTs.
+        let caps = borrow_global<TokenCaps>(@deadmkt);
+        let emm_meta = caps.emm_metadata_addr;
+        let kay_meta = caps.kay_metadata_addr;
+        let tee_meta = caps.tee_metadata_addr;
+
         fa_mint_to(caller_addr, SYMBOL_EMM, pending.m_amount);
+        escrow::deposit(caller, emm_meta, pending.m_amount);
+
         fa_mint_to(caller_addr, SYMBOL_KAY, pending.k_amount);
+        escrow::deposit(caller, kay_meta, pending.k_amount);
+
         fa_mint_to(caller_addr, SYMBOL_TEE, pending.t_amount);
+        escrow::deposit(caller, tee_meta, pending.t_amount);
 
         // Update global counters
         let gs = borrow_global_mut<GlobalMintState>(@deadmkt);
@@ -1031,48 +1301,103 @@ module deadmkt::tokens {
             m_amount: pending.m_amount,
             k_amount: pending.k_amount,
             t_amount: pending.t_amount,
-            timestamp: now,
+            timestamp: timestamp::now_seconds(),
         });
     }
 
+    // burn_mkt: Removed in DMKT9 -- use burn_from_escrow instead
+
     // ================================================================
-    // burn_mkt
+    // C2: burn_from_escrow -- escrow-to-SUPRA without wallet hop
     // ================================================================
 
-    public entry fun burn_mkt(
+    /// Burn equal triples from escrow, return SUPRA to trustee.
+    /// Tokens are debited from escrow and burned directly -- never touch wallet.
+    /// Use this for gas recovery or position reduction.
+    public entry fun burn_from_escrow(
         caller: &signer,
         burn_amount: u64,
     ) acquires Treasury, GlobalMintState, TokenCaps {
         let caller_addr = signer::address_of(caller);
-        let now = timestamp::now_seconds();
+        assert!(escrow::is_registered(caller_addr),
+            error::permission_denied(E_NOT_REGISTERED));
 
-        assert!(burn_amount > 0, error::invalid_argument(E_ZERO_AMOUNT));
+        let supra_return = burn_triples_from_escrow(caller_addr, burn_amount);
 
-        // Check FA wallet balances
-        assert!(fa_balance(caller_addr, SYMBOL_EMM) >= burn_amount,
-            error::invalid_state(E_INSUFFICIENT_BALANCE));
-        assert!(fa_balance(caller_addr, SYMBOL_KAY) >= burn_amount,
-            error::invalid_state(E_INSUFFICIENT_BALANCE));
-        assert!(fa_balance(caller_addr, SYMBOL_TEE) >= burn_amount,
-            error::invalid_state(E_INSUFFICIENT_BALANCE));
-
-        let supra_return = burn_amount * 3 * SUPRA_PER_TOKEN_UNIT;
-
+        // Return SUPRA to trustee (for gas)
         let treasury = borrow_global<Treasury>(@deadmkt);
         assert!(
             coin::balance<SupraCoin>(treasury.addr) >= supra_return,
             error::invalid_state(E_INSUFFICIENT_TREASURY)
         );
-
-        // Burn FA tokens from caller
-        fa_burn_from(caller, SYMBOL_EMM, burn_amount);
-        fa_burn_from(caller, SYMBOL_KAY, burn_amount);
-        fa_burn_from(caller, SYMBOL_TEE, burn_amount);
-
-        // Return SUPRA from treasury
         let treasury_signer =
             account::create_signer_with_capability(&treasury.signer_cap);
         coin::transfer<SupraCoin>(&treasury_signer, caller_addr, supra_return);
+
+        event::emit(MktBurned {
+            burner_address: caller_addr,
+            recipient_address: caller_addr,
+            amount_each: burn_amount,
+            supra_returned: supra_return,
+            timestamp: timestamp::now_seconds(),
+            reason: BURN_REASON_FROM_ESCROW,
+        });
+    }
+
+    /// Burn equal triples from escrow, return SUPRA to `recipient`.
+    /// The trustee initiates the burn and chooses the recipient (the node
+    /// supplies its configured payout address). Use this for profit takeout.
+    public entry fun burn_for_profit(
+        caller: &signer,
+        burn_amount: u64,
+        recipient: address,
+    ) acquires Treasury, GlobalMintState, TokenCaps {
+        let caller_addr = signer::address_of(caller);
+        assert!(escrow::is_registered(caller_addr),
+            error::permission_denied(E_NOT_REGISTERED));
+
+        let supra_return = burn_triples_from_escrow(caller_addr, burn_amount);
+
+        // Return SUPRA to the recipient (profit payout)
+        let treasury = borrow_global<Treasury>(@deadmkt);
+        assert!(
+            coin::balance<SupraCoin>(treasury.addr) >= supra_return,
+            error::invalid_state(E_INSUFFICIENT_TREASURY)
+        );
+        let treasury_signer =
+            account::create_signer_with_capability(&treasury.signer_cap);
+        coin::transfer<SupraCoin>(&treasury_signer, recipient, supra_return);
+
+        event::emit(MktBurned {
+            burner_address: caller_addr,
+            recipient_address: recipient,
+            amount_each: burn_amount,
+            supra_returned: supra_return,
+            timestamp: timestamp::now_seconds(),
+            reason: BURN_REASON_PROFIT_TAKEOUT,
+        });
+    }
+
+    /// Shared burn logic: debit equal triples from escrow, burn them,
+    /// update circulating supply. Returns the SUPRA amount to distribute.
+    fun burn_triples_from_escrow(
+        trustee_addr: address,
+        burn_amount: u64,
+    ): u64 acquires TokenCaps, GlobalMintState {
+        assert!(burn_amount > 0, error::invalid_argument(E_ZERO_AMOUNT));
+
+        // Debit and burn each token directly from escrow
+        let emm_meta = get_metadata_address(SYMBOL_EMM);
+        let kay_meta = get_metadata_address(SYMBOL_KAY);
+        let tee_meta = get_metadata_address(SYMBOL_TEE);
+
+        let emm_fa = escrow::debit_escrow(trustee_addr, emm_meta, burn_amount);
+        let kay_fa = escrow::debit_escrow(trustee_addr, kay_meta, burn_amount);
+        let tee_fa = escrow::debit_escrow(trustee_addr, tee_meta, burn_amount);
+
+        fa_burn(emm_fa, SYMBOL_EMM);
+        fa_burn(kay_fa, SYMBOL_KAY);
+        fa_burn(tee_fa, SYMBOL_TEE);
 
         // Update circulating supply
         let gs = borrow_global_mut<GlobalMintState>(@deadmkt);
@@ -1080,19 +1405,212 @@ module deadmkt::tokens {
         gs.circulating_k = gs.circulating_k - burn_amount;
         gs.circulating_t = gs.circulating_t - burn_amount;
 
-        event::emit(MktBurned {
-            burner_address: caller_addr,
-            amount_each: burn_amount,
-            supra_returned: supra_return,
-            timestamp: now,
+        // Return SUPRA value -- u128 intermediates (F6 exit-path sweep;
+        // H7 lemma f), asserted back into u64.
+        let supra_128 = (burn_amount as u128) * 3 * (SUPRA_PER_TOKEN_UNIT as u128);
+        assert!(supra_128 <= U64_MAX_U128, error::invalid_state(E_SUPRA_OVERFLOW));
+        (supra_128 as u64)
+    }
+
+    // ================================================================
+    // C3: claim_all_as_supra -- trustee exit as SUPRA
+    // ================================================================
+
+    /// Trustee claims all escrowed tokens as SUPRA to `recipient` (payout).
+    /// Burns max equal triples from escrow. Any imbalanced remainder stays
+    /// in escrow (not wallet). Tokens never pass through any wallet.
+    public entry fun claim_all_as_supra(
+        caller: &signer,
+        nft_id: u64,
+        recipient: address,
+    ) acquires Treasury, GlobalMintState, TokenCaps {
+        let caller_addr = signer::address_of(caller);
+
+        // Authorize and get max burnable triple amount
+        // (verifies caller is the trustee; handles holding period, grace, R52)
+        let (trustee_addr, burn_amount) =
+            escrow::authorize_claim_all(caller_addr, nft_id);
+
+        if (burn_amount > 0) {
+            let supra_return = burn_triples_from_escrow(trustee_addr, burn_amount);
+
+            // Return SUPRA to the recipient (payout)
+            let treasury = borrow_global<Treasury>(@deadmkt);
+            assert!(
+                coin::balance<SupraCoin>(treasury.addr) >= supra_return,
+                error::invalid_state(E_INSUFFICIENT_TREASURY)
+            );
+            let treasury_signer =
+                account::create_signer_with_capability(&treasury.signer_cap);
+            coin::transfer<SupraCoin>(&treasury_signer, recipient, supra_return);
+
+            event::emit(MktBurned {
+                burner_address: caller_addr,
+                recipient_address: recipient,
+                amount_each: burn_amount,
+                supra_returned: supra_return,
+                timestamp: timestamp::now_seconds(),
+                reason: BURN_REASON_CLAIM_ALL,
+            });
+        };
+    }
+
+    // ================================================================
+    // H5: convert_full_remainder_for_exit -- terminal conversion for
+    // exits::burn_trustee_nft (replaces the min-triple burn_to_supra_for_exit)
+    // ================================================================
+
+    /// Convert the ENTIRE escrow remainder per-token at the fixed peg
+    /// (SUPRA_PER_TOKEN_UNIT), pay the SUPRA to `recipient`, leave every
+    /// balance at zero. No-signer; called ONLY by the burn orchestrator.
+    ///
+    /// EXPLICIT CARVE-OUT from C-NO-PT-WD: this is an internal one-shot exit
+    /// conversion inside the terminal burn, NOT a user-facing per-token
+    /// withdrawal path -- C-NO-PT-WD stays in force everywhere else (the
+    /// authorize_* paths keep the equal-triple rule). Solvency is
+    /// per-token-unit by identity: every unit was minted against exactly
+    /// SUPRA_PER_TOKEN_UNIT of backing and converts at the same constant
+    /// (I2); circulating counters decrement exactly here (I5); all
+    /// multiplies in u128 (F6; H7 lemma f).
+    ///
+    /// Returns the SUPRA paid (0 if no escrow or empty escrow).
+    public(friend) fun convert_full_remainder_for_exit(
+        nft_id: u64,
+        recipient: address,
+    ): u64 acquires Treasury, GlobalMintState, TokenCaps {
+        let trustee_addr = nft::get_trustee_address(nft_id);
+
+        let emm_meta = get_metadata_address(SYMBOL_EMM);
+        let kay_meta = get_metadata_address(SYMBOL_KAY);
+        let tee_meta = get_metadata_address(SYMBOL_TEE);
+
+        let emm_bal = escrow::get_balance(nft_id, emm_meta);
+        let kay_bal = escrow::get_balance(nft_id, kay_meta);
+        let tee_bal = escrow::get_balance(nft_id, tee_meta);
+
+        if (emm_bal > 0) {
+            fa_burn(escrow::debit_escrow(trustee_addr, emm_meta, emm_bal), SYMBOL_EMM);
+        };
+        if (kay_bal > 0) {
+            fa_burn(escrow::debit_escrow(trustee_addr, kay_meta, kay_bal), SYMBOL_KAY);
+        };
+        if (tee_bal > 0) {
+            fa_burn(escrow::debit_escrow(trustee_addr, tee_meta, tee_bal), SYMBOL_TEE);
+        };
+
+        // Sum + peg conversion entirely in u128 (lemma f: no exit-path
+        // arithmetic overflows at maximum representable balances).
+        let total_128 = (emm_bal as u128) + (kay_bal as u128) + (tee_bal as u128);
+        if (total_128 == 0) {
+            return 0
+        };
+
+        // I5: circulating decrements exactly match the burned amounts.
+        let gs = borrow_global_mut<GlobalMintState>(@deadmkt);
+        gs.circulating_m = gs.circulating_m - emm_bal;
+        gs.circulating_k = gs.circulating_k - kay_bal;
+        gs.circulating_t = gs.circulating_t - tee_bal;
+
+        let supra_128 = total_128 * (SUPRA_PER_TOKEN_UNIT as u128);
+        assert!(supra_128 <= U64_MAX_U128, error::invalid_state(E_SUPRA_OVERFLOW));
+        let supra_return = (supra_128 as u64);
+
+        let treasury = borrow_global<Treasury>(@deadmkt);
+        assert!(
+            coin::balance<SupraCoin>(treasury.addr) >= supra_return,
+            error::invalid_state(E_INSUFFICIENT_TREASURY)
+        );
+        let treasury_signer =
+            account::create_signer_with_capability(&treasury.signer_cap);
+        coin::transfer<SupraCoin>(&treasury_signer, recipient, supra_return);
+
+        event::emit(ExitConversionExecuted {
+            nft_id,
+            trustee: trustee_addr,
+            recipient,
+            emm_burned: emm_bal,
+            kay_burned: kay_bal,
+            tee_burned: tee_bal,
+            supra_paid: supra_return,
+            timestamp: timestamp::now_seconds(),
         });
+
+        supra_return
+    }
+
+    /// H5: destroy the (fully-claimed) TokenVault at terminal burn. The burn
+    /// gate + expired-lock drain guarantee no unclaimed entry remains;
+    /// asserted structurally here -- either misreading of "active"
+    /// resurrects a ghost (a ghost VAULT under "active=unexpired", the F4
+    /// livelock under "active=any entry").
+    public(friend) fun destroy_token_vault_for_exit(trustee_addr: address)
+        acquires TokenVault
+    {
+        if (!exists<TokenVault>(trustee_addr)) {
+            return
+        };
+        let TokenVault { locks } = move_from<TokenVault>(trustee_addr);
+        let i = 0;
+        let len = vector::length(&locks);
+        while (i < len) {
+            assert!(vector::borrow(&locks, i).claimed,
+                error::invalid_state(E_HAS_ACTIVE_LOCKS));
+            i = i + 1;
+        };
+        // vector<TokenLock> has drop -- claimed husks are discarded.
+    }
+
+    // ================================================================
+    // rushed_withdrawal_as_supra -- trustee emergency exit as SUPRA
+    // ================================================================
+
+    /// Trustee rushed withdrawal as SUPRA to `recipient` (payout).
+    /// Burns max equal triples from escrow.
+    /// Requires prior request_rushed_withdrawal and grace period expiry.
+    /// Tokens never pass through any wallet.
+    public entry fun rushed_withdrawal_as_supra(
+        caller: &signer,
+        nft_id: u64,
+        recipient: address,
+    ) acquires Treasury, GlobalMintState, TokenCaps {
+        let caller_addr = signer::address_of(caller);
+
+        // Authorize and get max burnable triple amount
+        // (verifies caller is the trustee; handles grace, R52 freeze, pending)
+        let (trustee_addr, burn_amount) =
+            escrow::authorize_rushed_withdrawal(caller_addr, nft_id);
+
+        if (burn_amount > 0) {
+            let supra_return = burn_triples_from_escrow(trustee_addr, burn_amount);
+
+            // Return SUPRA to the recipient (payout)
+            let treasury = borrow_global<Treasury>(@deadmkt);
+            assert!(
+                coin::balance<SupraCoin>(treasury.addr) >= supra_return,
+                error::invalid_state(E_INSUFFICIENT_TREASURY)
+            );
+            let treasury_signer =
+                account::create_signer_with_capability(&treasury.signer_cap);
+            coin::transfer<SupraCoin>(&treasury_signer, recipient, supra_return);
+
+            event::emit(MktBurned {
+                burner_address: caller_addr,
+                recipient_address: recipient,
+                amount_each: burn_amount,
+                supra_returned: supra_return,
+                timestamp: timestamp::now_seconds(),
+                reason: BURN_REASON_RUSHED_WITHDRAWAL,
+            });
+        };
     }
 
     // ================================================================
     // lock_tokens
     // ================================================================
 
-    public entry fun lock_tokens(
+    /// Lock tokens directly from escrow into the vault.
+    /// Tokens never pass through the wallet.
+    public entry fun lock_from_escrow(
         caller: &signer,
         symbol: u8,
         amount: u64,
@@ -1112,19 +1630,13 @@ module deadmkt::tokens {
         assert!(min_duration_secs <= lock_config.max_lock_duration_secs,
             error::invalid_argument(E_LOCK_TOO_LONG));
 
-        // Check caller has sufficient FA balance
-        assert!(fa_balance(caller_addr, symbol) >= amount,
-            error::invalid_state(E_INSUFFICIENT_BALANCE));
+        // Withdraw FA from escrow directly (no wallet hop)
+        let meta_addr = get_metadata_address(symbol);
+        let fa = escrow::debit_escrow(caller_addr, meta_addr, amount);
 
-        // Withdraw FA from caller's primary store, deposit to vault
-        let caps = borrow_global<TokenCaps>(@deadmkt);
-        let vault = borrow_global<LockVault>(@deadmkt);
-        let meta_addr = if (symbol == SYMBOL_EMM) { caps.emm_metadata_addr }
-            else if (symbol == SYMBOL_KAY) { caps.kay_metadata_addr }
-            else { caps.tee_metadata_addr };
-        let meta_obj = object::address_to_object<Metadata>(meta_addr);
-        let fa = primary_fungible_store::withdraw(caller, meta_obj, amount);
-        primary_fungible_store::deposit(vault.addr, fa);
+        // Deposit FA into lock vault
+        let lock_vault = borrow_global<LockVault>(@deadmkt);
+        primary_fungible_store::deposit(lock_vault.addr, fa);
 
         let unlock_at = now + min_duration_secs;
 
@@ -1150,10 +1662,12 @@ module deadmkt::tokens {
     }
 
     // ================================================================
-    // unlock_tokens
+    // unlock_to_escrow
     // ================================================================
 
-    public entry fun unlock_tokens(
+    /// Unlock tokens from vault directly back into escrow.
+    /// Tokens never pass through the wallet.
+    public entry fun unlock_to_escrow(
         caller: &signer,
         lock_index: u64,
     ) acquires TokenVault, TokenCaps, LockVault {
@@ -1177,7 +1691,7 @@ module deadmkt::tokens {
         let amount = lock.amount;
         lock.claimed = true;
 
-        // Withdraw FA from vault resource account, deposit to caller
+        // Withdraw FA from lock vault
         let caps = borrow_global<TokenCaps>(@deadmkt);
         let lock_vault = borrow_global<LockVault>(@deadmkt);
         let meta_addr = if (symbol == SYMBOL_EMM) { caps.emm_metadata_addr }
@@ -1186,12 +1700,66 @@ module deadmkt::tokens {
         let meta_obj = object::address_to_object<Metadata>(meta_addr);
         let vault_signer = account::create_signer_with_capability(&lock_vault.signer_cap);
         let fa = primary_fungible_store::withdraw(&vault_signer, meta_obj, amount);
-        primary_fungible_store::deposit(caller_addr, fa);
+
+        // Deposit directly into escrow (not wallet)
+        escrow::credit_escrow(caller_addr, meta_addr, fa);
 
         event::emit(TokenUnlocked {
             trustee_address: caller_addr,
             symbol, amount,
             timestamp: now,
+        });
+    }
+
+    // ================================================================
+    // donate_dust -- gift sub-minimum tokens to another NFT's escrow
+    // ================================================================
+
+    /// Donate a sub-minimum token amount from caller's escrow to another
+    /// NFT's escrow. Amount must be < min_trade_quantity (can only move
+    /// untradeable dust). A hat tip to good counterparties.
+    public entry fun donate_dust(
+        caller: &signer,
+        recipient_nft_id: u64,
+        symbol: u8,
+        amount: u64,
+    ) acquires TokenCaps {
+        let caller_addr = signer::address_of(caller);
+
+        assert!(escrow::is_registered(caller_addr),
+            error::permission_denied(E_NOT_REGISTERED));
+        assert!(symbol <= 2, error::invalid_argument(E_INVALID_SYMBOL));
+        assert!(amount > 0, error::invalid_argument(E_ZERO_AMOUNT));
+
+        // Must be below trade minimum (can only donate dust)
+        let min_trade = pool_config::get_min_trade_quantity();
+        assert!(min_trade > 0 && amount < min_trade,
+            error::invalid_argument(E_DUST_TOO_LARGE));
+
+        // Recipient must be registered. (Liveness is NOT required: a dust
+        // donation is a zero-sum credit into the recipient's own escrow and
+        // refreshes their last_activity, same as any settlement credit.)
+        let recipient_addr = nft::get_trustee_address(recipient_nft_id);
+        assert!(escrow::is_registered(recipient_addr),
+            error::not_found(E_NOT_REGISTERED));
+
+        // Can't donate to yourself
+        assert!(caller_addr != recipient_addr,
+            error::invalid_argument(E_SELF_DONATE));
+
+        // Debit from sender's escrow
+        let meta_addr = get_metadata_address(symbol);
+        let fa = escrow::debit_escrow(caller_addr, meta_addr, amount);
+
+        // Credit to recipient's escrow
+        escrow::credit_escrow(recipient_addr, meta_addr, fa);
+
+        event::emit(DustDonated {
+            from_address: caller_addr,
+            to_nft_id: recipient_nft_id,
+            token_metadata: meta_addr,
+            amount,
+            timestamp: timestamp::now_seconds(),
         });
     }
 
@@ -1211,6 +1779,10 @@ module deadmkt::tokens {
             error::invalid_argument(E_INVALID_LOCK_DURATION));
         assert!(max_lock_duration_secs >= min_lock_duration_secs,
             error::invalid_argument(E_INVALID_LOCK_DURATION));
+        // H6: Exit-guarantee cap -- burns wait out live locks, so the max
+        // lock duration bounds the worst-case exit delay. Frozen at keyburn.
+        assert!(max_lock_duration_secs <= MAX_LOCK_DURATION_CAP_SECS,
+            error::invalid_argument(E_LOCK_CAP_EXCEEDED));
 
         let config = borrow_global_mut<LockConfig>(@deadmkt);
         config.min_lock_duration_secs = min_lock_duration_secs;
@@ -1227,27 +1799,44 @@ module deadmkt::tokens {
     public entry fun update_mint_config(
         admin: &signer,
         first_mint_hold_secs: u64,
-        vdrf_timeout_blocks: u64,
+        dvrf_timeout_blocks: u64,
         block_base_duration_secs: u64,
         rotation_hour_step: u64,
-        vdrf_enabled: bool,
+        dvrf_enabled: bool,
     ) acquires MintConfig {
         let admin_addr = signer::address_of(admin);
         assert!(admin_addr == pool_config::get_admin(),
             error::permission_denied(E_NOT_ADMIN));
-        assert!(vdrf_timeout_blocks >= 1,
+        assert!(dvrf_timeout_blocks >= 1,
             error::invalid_argument(E_INVALID_LOCK_DURATION));
         assert!(block_base_duration_secs >= 1,
             error::invalid_argument(E_INVALID_LOCK_DURATION));
         assert!(rotation_hour_step >= 1,
             error::invalid_argument(E_INVALID_LOCK_DURATION));
+        // H6: cross-module relational floor -- a living trustee can always
+        // claim their first mint before becoming judgeable (H4's
+        // pre-registration is_abandoned arm keys on created_at +
+        // UNREGISTERED_GRACE). This update path is the only place that can
+        // violate the relation; init_module asserts it for the defaults.
+        assert!(first_mint_hold_secs <= nft::get_unregistered_grace_secs(),
+            error::invalid_argument(E_HOLD_EXCEEDS_UNREGISTERED_GRACE));
 
         let config = borrow_global_mut<MintConfig>(@deadmkt);
         config.first_mint_hold_secs = first_mint_hold_secs;
-        config.vdrf_timeout_blocks = vdrf_timeout_blocks;
+        config.dvrf_timeout_blocks = dvrf_timeout_blocks;
         config.block_base_duration_secs = block_base_duration_secs;
         config.rotation_hour_step = rotation_hour_step;
-        config.vdrf_enabled = vdrf_enabled;
+        config.dvrf_enabled = dvrf_enabled;
+
+        event::emit(MintConfigUpdated {
+            updated_by: admin_addr,
+            first_mint_hold_secs,
+            dvrf_timeout_blocks,
+            block_base_duration_secs,
+            rotation_hour_step,
+            dvrf_enabled,
+            timestamp: timestamp::now_seconds(),
+        });
     }
 
     // ================================================================
@@ -1263,30 +1852,54 @@ module deadmkt::tokens {
     //
     // Guards (Gap H from state analysis):
     //   1. No unclaimed PendingMint
-    //   2. Not the active VDRF trigger minter
+    //   2. Not the active DVRF trigger minter
     //   3. No active (unclaimed) token locks
     // ================================================================
 
     public entry fun safe_deregister(
-        beneficiary: &signer,
+        caller: &signer,
         nft_id: u64,
     ) acquires NftMintState, GlobalMintState, TokenVault {
         let trustee_addr = nft::get_trustee_address(nft_id);
 
-        // Guard 1: no unclaimed pending mint
-        assert!(!has_pending_mint(trustee_addr),
-            error::invalid_state(E_HAS_PENDING_MINT));
-
-        // Guard 2: not the VDRF trigger minter
-        assert!(!is_vdrf_trigger(trustee_addr),
-            error::invalid_state(E_IS_VDRF_TRIGGER));
-
-        // Guard 3: no active locks in vault
-        assert!(!has_active_locks(trustee_addr),
-            error::invalid_state(E_HAS_ACTIVE_LOCKS));
+        // H4: the shared pending-state trio (same gate as burn_trustee_nft).
+        assert_no_pending_state(trustee_addr);
 
         // All clear -- delegate to escrow
-        escrow::deregister_trader(beneficiary, nft_id);
+        escrow::deregister_trader(caller, nft_id);
+    }
+
+    // ================================================================
+    // H4: shared pending-state predicate
+    //
+    // ONE definition of "this member has unfinished token-layer state" --
+    // pending mint, global dVRF trigger, or unclaimed locks (the exact
+    // safe_deregister trio). Consumed by BOTH safe_deregister and
+    // exits::burn_trustee_nft so the two paths cannot drift.
+    // H7 lemma (b): after exits::resolve_inactive, has_pending_state is
+    // false (modulo UNEXPIRED locks, which resolve waits out by design).
+    // ================================================================
+
+    #[view]
+    public fun has_pending_state(addr: address): bool
+        acquires NftMintState, GlobalMintState, TokenVault
+    {
+        has_pending_mint(addr) || is_dvrf_trigger(addr) || has_active_locks(addr)
+    }
+
+    /// Assert-flavored variant preserving the three distinct error codes.
+    /// Guard 1: no unclaimed pending mint (E_HAS_PENDING_MINT).
+    /// Guard 2: not the dVRF trigger minter (E_IS_DVRF_TRIGGER).
+    /// Guard 3: no unclaimed locks in vault (E_HAS_ACTIVE_LOCKS).
+    public fun assert_no_pending_state(addr: address)
+        acquires NftMintState, GlobalMintState, TokenVault
+    {
+        assert!(!has_pending_mint(addr),
+            error::invalid_state(E_HAS_PENDING_MINT));
+        assert!(!is_dvrf_trigger(addr),
+            error::invalid_state(E_IS_DVRF_TRIGGER));
+        assert!(!has_active_locks(addr),
+            error::invalid_state(E_HAS_ACTIVE_LOCKS));
     }
 
     // ================================================================
@@ -1315,8 +1928,8 @@ module deadmkt::tokens {
     #[view]
     public fun get_mint_config(): (u64, u64, u64, u64, bool) acquires MintConfig {
         let mc = borrow_global<MintConfig>(@deadmkt);
-        (mc.first_mint_hold_secs, mc.vdrf_timeout_blocks,
-         mc.block_base_duration_secs, mc.rotation_hour_step, mc.vdrf_enabled)
+        (mc.first_mint_hold_secs, mc.dvrf_timeout_blocks,
+         mc.block_base_duration_secs, mc.rotation_hour_step, mc.dvrf_enabled)
     }
 
     #[view]
@@ -1397,10 +2010,10 @@ module deadmkt::tokens {
         option::is_some(&nft_state.pending_mint)
     }
 
-    /// Returns true if the address is the current VDRF trigger minter.
-    public fun is_vdrf_trigger(addr: address): bool acquires GlobalMintState {
+    /// Returns true if the address is the current DVRF trigger minter.
+    public fun is_dvrf_trigger(addr: address): bool acquires GlobalMintState {
         let gs = borrow_global<GlobalMintState>(@deadmkt);
-        gs.state == STATE_VDRF_PENDING && gs.pending_trigger_address == addr
+        gs.state == STATE_DVRF_PENDING && gs.pending_trigger_address == addr
     }
 
     /// Returns true if the address has any unclaimed locks.
@@ -1421,6 +2034,49 @@ module deadmkt::tokens {
         false
     }
 
+    /// H5: true if the address has any unclaimed lock that is still LIVE
+    /// (unexpired). These are the only locks that block a burn -- the F4
+    /// wait-out; expired entries are drained by the conversion.
+    public fun has_unexpired_locks(addr: address): bool acquires TokenVault {
+        if (!exists<TokenVault>(addr)) {
+            return false
+        };
+        let now = timestamp::now_seconds();
+        let vault = borrow_global<TokenVault>(addr);
+        let i = 0;
+        let len = vector::length(&vault.locks);
+        while (i < len) {
+            let lock = vector::borrow(&vault.locks, i);
+            if (!lock.claimed && now < lock.minimum_unlock_at) {
+                return true
+            };
+            i = i + 1;
+        };
+        false
+    }
+
+    /// H4: true if the address has any unclaimed lock whose expiry has
+    /// passed (same comparator as unlock_to_escrow: claimable AT the
+    /// boundary). These are the locks resolve_inactive may clear; unexpired
+    /// locks are waited out.
+    public fun has_expired_unclaimed_locks(addr: address): bool acquires TokenVault {
+        if (!exists<TokenVault>(addr)) {
+            return false
+        };
+        let now = timestamp::now_seconds();
+        let vault = borrow_global<TokenVault>(addr);
+        let i = 0;
+        let len = vector::length(&vault.locks);
+        while (i < len) {
+            let lock = vector::borrow(&vault.locks, i);
+            if (!lock.claimed && now >= lock.minimum_unlock_at) {
+                return true
+            };
+            i = i + 1;
+        };
+        false
+    }
+
     // ================================================================
     // Test-only functions
     // ================================================================
@@ -1431,9 +2087,81 @@ module deadmkt::tokens {
     }
 
     #[test_only]
-    public fun simulate_vdrf_callback_for_test(
+    public fun simulate_dvrf_callback_for_test(
         roll: u64,
     ) acquires GlobalMintState, NftMintState, PendingMintEscrow, MintConfig {
         process_roll(roll);
+    }
+
+    // Test helper: poke a PendingMint into NftMintState at the trustee's
+    // address without staging Treasury / PendingMintEscrow / dVRF state.
+    // Used by exits_tests to exercise the pending-state gate on
+    // burn_trustee_nft and the H4 resolve path.
+    #[test_only]
+    public fun set_pending_mint_for_test(
+        trustee: &signer,
+        m_amount: u64,
+        k_amount: u64,
+        t_amount: u64,
+        supra_cost: u64,
+        claimable_at: u64,
+    ) acquires NftMintState {
+        let addr = signer::address_of(trustee);
+        let pm = PendingMint { m_amount, k_amount, t_amount, supra_cost, claimable_at };
+        if (!exists<NftMintState>(addr)) {
+            move_to(trustee, NftMintState {
+                first_mint_completed: false,
+                pending_mint: option::some(pm),
+            });
+        } else {
+            let st = borrow_global_mut<NftMintState>(addr);
+            st.pending_mint = option::some(pm);
+        };
+    }
+
+    // Test helper: clear PendingMint from NftMintState. Mirror of the
+    // above; used by tests that want to exercise the post-resolve path.
+    #[test_only]
+    public fun clear_pending_mint_for_test(addr: address) acquires NftMintState {
+        if (exists<NftMintState>(addr)) {
+            let st = borrow_global_mut<NftMintState>(addr);
+            st.pending_mint = option::none();
+        };
+    }
+
+    // Test helper: the PendingMintEscrow resource-account address, so H4
+    // resolve tests can fund it to back a poked PendingMint.
+    #[test_only]
+    public fun get_pending_escrow_addr(): address acquires PendingMintEscrow {
+        borrow_global<PendingMintEscrow>(@deadmkt).addr
+    }
+
+    // Test helper: stage the address as the global dVRF trigger (H4 tests:
+    // burn-while-trigger aborts; resolve_inactive clears the trigger).
+    // pending_since is set to the CURRENT block, so tests exercise the
+    // timeout bound by advancing blocks (or lowering dvrf_timeout_blocks).
+    #[test_only]
+    public fun set_dvrf_trigger_for_test(addr: address, supra_committed: u64)
+        acquires GlobalMintState
+    {
+        let gs = borrow_global_mut<GlobalMintState>(@deadmkt);
+        gs.state = STATE_DVRF_PENDING;
+        gs.pending_trigger_address = addr;
+        gs.pending_trigger_supra = supra_committed;
+        gs.pending_since = block::get_current_block_height();
+    }
+
+    // Test helper: does an NftMintState resource exist at addr (H4: asserts
+    // destroy_mint_state_for_exit actually removed it).
+    #[test_only]
+    public fun mint_state_exists_for_test(addr: address): bool {
+        exists<NftMintState>(addr)
+    }
+
+    // H5 test helper: does a TokenVault still exist at addr (lemma-e
+    // assertions: after burn, no member-keyed resource).
+    #[test_only]
+    public fun token_vault_exists_for_test(addr: address): bool {
+        exists<TokenVault>(addr)
     }
 }

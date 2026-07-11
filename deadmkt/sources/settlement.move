@@ -75,6 +75,13 @@ module deadmkt::settlement {
     const E_DUPLICATE_HASH: u64 = 34;
     const E_INVALID_COMMIT_SIG: u64 = 35;
     const E_NOT_BLOCKED: u64 = 36;
+    const E_REPORT_TOO_OLD: u64 = 37;  // H2: reported batch outside REPORT_WINDOW_BATCHES
+    const E_ADMIN_BURNED: u64 = 38;    // H1: admin is the keyburn sentinel
+
+    /// H1: keyburn sentinel (mirrors ops_treasury). The settlement admin has
+    /// NO transfer machinery by design (verified 2026-07-06) -- burn_admin is
+    /// the only way the field ever changes, so no resurrection path exists.
+    const BURNED_ADMIN_SENTINEL: address = @0x0;
 
     /// Side constants
     const SIDE_SELL: u8 = 0;
@@ -82,6 +89,7 @@ module deadmkt::settlement {
 
     /// Price precision: 8 decimal places (100_000_000)
     const PRICE_DECIMALS: u128 = 100000000;
+    const U64_MAX: u128 = 18446744073709551615;  // overflow guard: largest u64 value
 
     // ================================================================
     // Resources -- module level (stored at @deadmkt)
@@ -228,6 +236,13 @@ module deadmkt::settlement {
     struct NFTUnblocked has drop, store {
         nft_id: u64,
         unblocked_by: address,
+        timestamp: u64,
+    }
+
+    #[event]
+    /// H1 keyburn: the settlement admin was replaced with the sentinel.
+    struct AdminKeyBurned has drop, store {
+        previous_admin: address,
         timestamp: u64,
     }
 
@@ -479,7 +494,16 @@ module deadmkt::settlement {
         );
         let market = table::borrow(&market_store.markets, symbol);
         assert!(market.is_active, error::invalid_state(E_MARKET_NOT_ACTIVE));
-        assert!(fill_quantity >= market.min_quantity, error::invalid_argument(E_QUANTITY_TOO_SMALL));
+        // Enforce the higher of global min_trade_quantity and per-pair min_quantity.
+        let global_min = pool_config::get_min_trade_quantity();
+        let effective_min = if (global_min > market.min_quantity) { global_min } else { market.min_quantity };
+        // SET-2 calibration note: effective_min floors the BASE quantity only.
+        // The derived quote (fill_quantity * midpoint / 1e8, below) is NOT floored,
+        // so a matcher-valid fill at a sub-1.0 midpoint price can round quote to 0
+        // and abort E_QUOTE_AMOUNT_ZERO (clean abort, no partial swap, but wastes
+        // the gas payer's tx). Calibrate per-pair min_quantity against the lowest
+        // expected price so the smallest allowed fill still yields quote >= 1.
+        assert!(fill_quantity >= effective_min, error::invalid_argument(E_QUANTITY_TOO_SMALL));
 
         let base_metadata = market.base_metadata;
         let quote_metadata = market.quote_metadata;
@@ -499,7 +523,7 @@ module deadmkt::settlement {
         let quote_amount_128 = ((fill_quantity as u128) * settlement_price_128) / PRICE_DECIMALS;
         assert!(quote_amount_128 > 0, error::invalid_state(E_QUOTE_AMOUNT_ZERO));
         assert!(
-            quote_amount_128 <= (18446744073709551615u128), // u64::MAX
+            quote_amount_128 <= U64_MAX,
             error::invalid_state(E_QUOTE_AMOUNT_OVERFLOW)
         );
         let quote_amount = (quote_amount_128 as u64);
@@ -570,6 +594,14 @@ module deadmkt::settlement {
         // active traders. Explicit heartbeat only needed during idle periods.
         pool_config::record_heartbeat(buyer_nft_id);
         pool_config::record_heartbeat(seller_nft_id);
+
+        // H2: stamp the quiet clock for BOTH parties. Settlement is the ONLY
+        // writer of this stamp -- a member starts their exit clock by ceasing
+        // to sign (commitments past settlement_max_age can no longer be
+        // settled against them), then waits REPORT_WINDOW_BATCHES quiet
+        // batches before burn_trustee_nft passes.
+        pool_config::record_settlement_stamp(buyer_nft_id);
+        pool_config::record_settlement_stamp(seller_nft_id);
     }
 
     // ================================================================
@@ -586,6 +618,7 @@ module deadmkt::settlement {
     ) acquires SettlementRegistry, MarketStore {
         let admin_addr = signer::address_of(admin);
         let registry = borrow_global<SettlementRegistry>(@deadmkt);
+        assert!(registry.admin != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == registry.admin, error::permission_denied(E_NOT_ADMIN));
         assert!(min_quantity >= 1, error::invalid_argument(E_INVALID_MIN_QUANTITY));
 
@@ -622,6 +655,7 @@ module deadmkt::settlement {
     ) acquires SettlementRegistry, MarketStore {
         let admin_addr = signer::address_of(admin);
         let registry = borrow_global<SettlementRegistry>(@deadmkt);
+        assert!(registry.admin != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == registry.admin, error::permission_denied(E_NOT_ADMIN));
         assert!(new_min_quantity >= 1, error::invalid_argument(E_INVALID_MIN_QUANTITY));
 
@@ -645,6 +679,7 @@ module deadmkt::settlement {
     ) acquires SettlementRegistry, MarketStore {
         let admin_addr = signer::address_of(admin);
         let registry = borrow_global<SettlementRegistry>(@deadmkt);
+        assert!(registry.admin != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == registry.admin, error::permission_denied(E_NOT_ADMIN));
 
         let store = borrow_global_mut<MarketStore>(@deadmkt);
@@ -665,6 +700,7 @@ module deadmkt::settlement {
     ) acquires SettlementRegistry, MarketStore {
         let admin_addr = signer::address_of(admin);
         let registry = borrow_global<SettlementRegistry>(@deadmkt);
+        assert!(registry.admin != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == registry.admin, error::permission_denied(E_NOT_ADMIN));
 
         let store = borrow_global_mut<MarketStore>(@deadmkt);
@@ -689,6 +725,7 @@ module deadmkt::settlement {
     ) acquires SettlementRegistry, MarketStore {
         let admin_addr = signer::address_of(admin);
         let registry = borrow_global<SettlementRegistry>(@deadmkt);
+        assert!(registry.admin != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == registry.admin, error::permission_denied(E_NOT_ADMIN));
 
         let store = borrow_global_mut<MarketStore>(@deadmkt);
@@ -708,7 +745,15 @@ module deadmkt::settlement {
 
     // ================================================================
     // Entry: Pause / Unpause
-    // Called by pool_config::pause_all/unpause_all atomically.
+    //
+    // F8-FIX (2026-07-06): the old comment here claimed pool_config's
+    // pause_all pauses settlement atomically. IT DOES NOT -- this pause
+    // state and pool_config::PauseState are two INDEPENDENT flags with no
+    // coupling in either direction; each must be set/cleared by its own
+    // admin call. KEYBURN HAZARD if misread: burning the admin keys (H1)
+    // while this flag is true would freeze trading FOREVER (unpause is
+    // admin-gated and the admin is a sentinel). The AOE6 checklist
+    // therefore verifies BOTH pause states are false before any burn.
     // ================================================================
 
     /// Pause settlement. Settlements for batches > pause_after_batch are rejected.
@@ -717,6 +762,7 @@ module deadmkt::settlement {
     ) acquires SettlementRegistry {
         let admin_addr = signer::address_of(admin);
         let registry = borrow_global_mut<SettlementRegistry>(@deadmkt);
+        assert!(registry.admin != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == registry.admin, error::permission_denied(E_NOT_ADMIN));
 
         registry.is_paused = true;
@@ -729,6 +775,7 @@ module deadmkt::settlement {
     ) acquires SettlementRegistry {
         let admin_addr = signer::address_of(admin);
         let registry = borrow_global_mut<SettlementRegistry>(@deadmkt);
+        assert!(registry.admin != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == registry.admin, error::permission_denied(E_NOT_ADMIN));
 
         registry.is_paused = false;
@@ -763,11 +810,20 @@ module deadmkt::settlement {
         let commits_per_batch = pool_config::get_commits_per_batch();
         assert!(hash_count > commits_per_batch, error::invalid_argument(E_INSUFFICIENT_EVIDENCE));
 
-        // STEP 3: STALENESS -- batch must be recent
+        // STEP 3: REPORT WINDOW (H2) -- the reported batch must be within
+        // REPORT_WINDOW_BATCHES of the current batch. This bound and the
+        // exits.move burn quiet gate read the ONE pool_config constant, which
+        // is what makes the report/burn PARTITION hold (H7 lemma c): a report
+        // is acceptable exactly while the accused could not yet have passed
+        // the quiet gate. INCLUSIVE-ABORT pairing: at current == batch_id + K
+        // the report is still ACCEPTED (and the burn still aborts); at K + 1
+        // the report is rejected (and the burn proceeds).
+        // (Pre-H2 this read settlement_max_age; that param remains the
+        // settle_match staleness bound only -- see STEP 0 of settle_match.)
         let current_batch = pool_config::get_current_batch_id();
-        let max_age = pool_config::get_settlement_max_age();
-        assert!(current_batch >= batch_id, error::invalid_state(E_BATCH_TOO_OLD));
-        assert!(current_batch - batch_id <= max_age, error::invalid_state(E_BATCH_TOO_OLD));
+        let report_window = pool_config::get_report_window_batches();
+        assert!(current_batch >= batch_id, error::invalid_state(E_REPORT_TOO_OLD));
+        assert!(current_batch - batch_id <= report_window, error::invalid_state(E_REPORT_TOO_OLD));
 
         // STEP 4: FORMAT VALIDATION (R52)
         let i = 0;
@@ -856,6 +912,7 @@ module deadmkt::settlement {
     ) acquires SettlementRegistry {
         let admin_addr = signer::address_of(admin);
         let registry = borrow_global<SettlementRegistry>(@deadmkt);
+        assert!(registry.admin != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == registry.admin, error::permission_denied(E_NOT_ADMIN));
 
         assert!(
@@ -870,6 +927,32 @@ module deadmkt::settlement {
             unblocked_by: admin_addr,
             timestamp: timestamp::now_seconds(),
         });
+    }
+
+    /// H1 keyburn: replace the settlement admin with the sentinel. One-way.
+    /// After this every admin entry (markets, pause, unblock) aborts
+    /// E_ADMIN_BURNED. No transfer machinery exists in this module, so no
+    /// pending-transfer resurrection guard is needed.
+    public entry fun burn_admin(admin: &signer) acquires SettlementRegistry {
+        let admin_addr = signer::address_of(admin);
+        let registry = borrow_global_mut<SettlementRegistry>(@deadmkt);
+
+        assert!(registry.admin != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
+        assert!(admin_addr == registry.admin, error::permission_denied(E_NOT_ADMIN));
+
+        let previous = registry.admin;
+        registry.admin = BURNED_ADMIN_SENTINEL;
+
+        event::emit(AdminKeyBurned {
+            previous_admin: previous,
+            timestamp: timestamp::now_seconds(),
+        });
+    }
+
+    #[view]
+    /// H1b: true once the settlement admin is the keyburn sentinel.
+    public fun is_admin_burned(): bool acquires SettlementRegistry {
+        borrow_global<SettlementRegistry>(@deadmkt).admin == BURNED_ADMIN_SENTINEL
     }
 
     // ================================================================

@@ -26,6 +26,7 @@ module deadmkt::pool_config {
 
     friend deadmkt::escrow;
     friend deadmkt::settlement;
+    friend deadmkt::exits;
 
     // ================================================================
     // Error codes (SPEC-aligned)
@@ -51,12 +52,47 @@ module deadmkt::pool_config {
     const E_PENDING_TRANSFER_EXISTS: u64 = 18;
     const E_TIMEOUT_TOO_SHORT: u64 = 19;
     const E_INTERVAL_TOO_HIGH: u64 = 20;
+    const E_MIN_TRADE_ZERO: u64 = 21;
+    const E_LIVE_COUNT_UNDERFLOW: u64 = 22;     // invariant guard: live_nft_count underflow / positivity
+    const E_ADMIN_BURNED: u64 = 23;             // H1: admin is the keyburn sentinel
+    const E_SETTLEMENT_AGE_TOO_HIGH: u64 = 24;  // H6: settlement_max_age above the hard cap
 
     // ================================================================
     // Constants
     // ================================================================
 
     const ADMIN_TRANSFER_DELAY_BATCHES: u64 = 10;
+
+    /// H1: keyburn sentinel (mirrors ops_treasury). One-way: burn_admin
+    /// replaces the admin with this address; every admin entry then aborts
+    /// E_ADMIN_BURNED.
+    const BURNED_ADMIN_SENTINEL: address = @0x0;
+
+    /// H6: hard cap on settlement_max_age -- an EXIT-GUARANTEE parameter
+    /// (S1): it bounds the quiet-clock re-stamp window (a counterparty can
+    /// settle a member's still-valid signed commitments, refreshing their
+    /// stamp, for at most this many batches after the member's LAST signed
+    /// commitment; worst-case burn delay = settlement_max_age + K).
+    /// PLACEHOLDER 720 batches (~K's scale) pending user calibration at AOE6.
+    const SETTLEMENT_MAX_AGE_CAP: u64 = 720;
+
+    // H2: Quiet-period / report window, in batches. The ONE constant read by
+    // BOTH report acceptance (settlement::report_commit_violation STEP 3) and
+    // the burn quiet gate (exits::burn_trustee_nft) -- coupling them to a
+    // single value is what makes the report/burn PARTITION hold: there is no
+    // batch in which a report is still acceptable and the burn gate passes
+    // (H7 lemma c). Batch-denominated (block height), NOT wall-clock, so
+    // burns survive total network death.
+    //
+    // Hours-scale by design: post-H5 this prices access to the imbalanced
+    // remainder of member capital, so it must be a bounded delay, not days.
+    //
+    // PLACEHOLDER VALUE pending the AOE5-M measurement pass:
+    //   REPORT_WINDOW_BATCHES = target_hours / measured_batch_duration.
+    // At the init default of 20 blocks/batch and ~1s blocks, 720 batches is
+    // roughly 4 hours. Calibrate before the AOE6 package freeze.
+    // Floor: 0 < K (spec pin + pinning unit test; no update path exists).
+    const REPORT_WINDOW_BATCHES: u64 = 720;
 
     /// Gossip wire protocol version. Nodes compare this against their local
     /// PROTOCOL_VERSION on startup. Mismatch = node binary is out of date.
@@ -152,6 +188,15 @@ module deadmkt::pool_config {
         commit_count: u64,
     }
 
+    // H2: last-settled-batch stamps -- the quiet clock's state. Written by
+    // settlement::settle_match for BOTH parties (friend); read by the exits
+    // burn gate. Heartbeats, deposits and claims do NOT write this stamp:
+    // staying alive while quiet-clocking toward exit is intended. An absent
+    // stamp reads as quiet (a never-settled member may burn -- W2).
+    struct SettlementStamps has key {
+        stamps: Table<u64, u64>,          // nft_id -> batch id of last settle_match participation
+    }
+
     /// Heartbeat liveness registry. Tracks which NFTs have active heartbeats.
     /// Sweep logic in auto_adjust_pools reaps entries that exceed timeout.
     struct HeartbeatRegistry has key {
@@ -161,6 +206,13 @@ module deadmkt::pool_config {
         recommended_interval: u64,        // on-chain heartbeat interval (default 10)
         sweep_cursor: u64,                // partial sweep position in active_nfts
         sweep_batch_size: u64,            // entries checked per block (default 50)
+    }
+
+    /// Global trade minimum. Enforced in settlement (fill_quantity) and
+    /// token minting (each token amount). Single source of truth --
+    /// replaces per-pair min_quantity as the authoritative floor.
+    struct TradeConfig has key {
+        min_trade_quantity: u64,  // raw token units (5 decimals). 0 = no minimum.
     }
 
     // ================================================================
@@ -254,6 +306,13 @@ module deadmkt::pool_config {
     }
 
     #[event]
+    /// H1 keyburn: the pool_config admin was replaced with the sentinel.
+    struct AdminKeyBurned has drop, store {
+        previous_admin: address,
+        timestamp: u64,
+    }
+
+    #[event]
     struct BatchEpochReset has drop, store {
         anchor_block: u64,
         anchor_batch_id: u64,
@@ -282,6 +341,13 @@ module deadmkt::pool_config {
         timestamp: u64,
     }
 
+    #[event]
+    struct TradeConfigUpdated has drop, store {
+        min_trade_quantity: u64,
+        updated_by: address,
+        timestamp: u64,
+    }
+
     // ================================================================
     // init_module
     // ================================================================
@@ -290,6 +356,15 @@ module deadmkt::pool_config {
         let deployer_addr = signer::address_of(deployer);
         let current_block = block::get_current_block_height();
 
+        // H6: floors fire at BOTH init and update (the Exit-guarantee cap
+        // on settlement_max_age plus the existing R54 relation).
+        let init_settlement_max_age = 30;   // R54: raised from 10 after testnet log analysis
+        let init_rushed_grace = 30;         // R54: must >= settlement_max_age
+        assert!(init_settlement_max_age <= SETTLEMENT_MAX_AGE_CAP,
+            error::invalid_argument(E_SETTLEMENT_AGE_TOO_HIGH));
+        assert!(init_rushed_grace >= init_settlement_max_age,
+            error::invalid_argument(E_GRACE_TOO_LOW));
+
         move_to(deployer, BatchParams {
             blocks_per_batch: 20,
             commit_blocks: 6,
@@ -297,8 +372,8 @@ module deadmkt::pool_config {
             match_blocks: 2,
             swap_blocks: 4,
             commits_per_batch: 3,
-            settlement_max_age: 30,     // R54: raised from 10 after testnet log analysis
-            rushed_grace_batches: 30,   // R54: must >= settlement_max_age
+            settlement_max_age: init_settlement_max_age,
+            rushed_grace_batches: init_rushed_grace,
         });
 
         move_to(deployer, BatchEpoch {
@@ -306,12 +381,18 @@ module deadmkt::pool_config {
             anchor_batch_id: 0,
         });
 
+        // PC1 (2026-05-22): init_module defaults now reflect mainnet
+        // production targets. Previous values (1300/1800/800/10) were
+        // placeholders that every deploy overrode via update_pool_sizing.
+        // The production target is target=320 (pools split around 440-trustee
+        // mark, merge below 200), with a 2-batch cooldown for quicker
+        // re-sharding.
         move_to(deployer, PoolConfig {
             num_pools: 1,
-            target_pool_size: 1300,
-            split_threshold: 1800,
-            merge_threshold: 800,
-            adjustment_cooldown: 10,
+            target_pool_size: 320,
+            split_threshold: 440,
+            merge_threshold: 200,
+            adjustment_cooldown: 2,
             last_adjustment_batch: 0,
             live_nft_count: 0,
             has_pending_adjustment: false,
@@ -336,13 +417,26 @@ module deadmkt::pool_config {
             records: table::new(),
         });
 
+        move_to(deployer, SettlementStamps {
+            stamps: table::new(),
+        });
+
+        // PC1: timeout_batches bumped from 50 to 500 to match the
+        // production-target heartbeat window used in every DMKT12+ deploy.
+        // recommended_interval stays at 10 per the PC1 spec (the runbook
+        // bumps it to 100 post-deploy; spec didn't mandate the init
+        // change). Invariant: timeout >= 2 * interval (500 >= 20, OK).
         move_to(deployer, HeartbeatRegistry {
             heartbeats: table::new(),
             active_nfts: vector::empty(),
-            timeout_batches: 50,
+            timeout_batches: 500,
             recommended_interval: 10,
             sweep_cursor: 0,
             sweep_batch_size: 50,
+        });
+
+        move_to(deployer, TradeConfig {
+            min_trade_quantity: 0,  // 0 = no minimum (testnet default)
         });
     }
 
@@ -441,6 +535,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, PauseState, BatchParams, BatchEpoch, PendingParamUpdate, PoolConfig {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
 
         let pause = borrow_global_mut<PauseState>(@deadmkt);
@@ -469,6 +564,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, PauseState {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
 
         let pause = borrow_global_mut<PauseState>(@deadmkt);
@@ -500,6 +596,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, BatchParams, BatchEpoch, PendingParamUpdate, PoolConfig {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
         assert!(
             !exists<PendingParamUpdate>(admin_addr),
@@ -527,6 +624,12 @@ module deadmkt::pool_config {
         assert!(swap_blocks >= 1, error::invalid_argument(E_PHASE_TOO_SHORT));
         assert!(commits_per_batch >= 1, error::invalid_argument(E_COMMITS_TOO_LOW));
         assert!(settlement_max_age >= 10, error::invalid_argument(E_SETTLEMENT_AGE_TOO_LOW));
+        // H6: Exit-guarantee cap (S1) -- settlement_max_age bounds the
+        // quiet-clock re-stamp window, so it must be capped or a fossilized
+        // config could stretch the worst-case exit delay unboundedly.
+        // init default (30) satisfies the cap by inspection + pinning test.
+        assert!(settlement_max_age <= SETTLEMENT_MAX_AGE_CAP,
+            error::invalid_argument(E_SETTLEMENT_AGE_TOO_HIGH));
         // R54: rushed withdrawal must not execute before in-flight settlements land
         assert!(
             rushed_grace_batches >= settlement_max_age,
@@ -564,6 +667,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, PendingParamUpdate {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
         assert!(
             exists<PendingParamUpdate>(admin_addr),
@@ -588,6 +692,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, PoolConfig {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
 
         let pool = borrow_global_mut<PoolConfig>(@deadmkt);
@@ -616,6 +721,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, PoolConfig {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
 
         assert!(target_pool_size >= 1, error::invalid_argument(E_BLOCKS_TOO_LOW));
@@ -646,6 +752,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, PauseState, BatchEpoch {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
 
         let pause = borrow_global<PauseState>(@deadmkt);
@@ -673,6 +780,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, BatchParams, BatchEpoch, PendingParamUpdate, PoolConfig {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
         assert!(
             new_admin != @0x0 && new_admin != config.admin_address,
@@ -712,6 +820,15 @@ module deadmkt::pool_config {
             let config = borrow_global<AdminConfig>(@deadmkt);
             config.admin_address
         };
+
+        // H1 resurrection guard: a confirm must never overwrite the keyburn
+        // sentinel. (burn_admin also refuses to run with a transfer pending,
+        // so this state is doubly unreachable -- guarded in-contract at BOTH
+        // ends, not by checklist.)
+        assert!(
+            old_admin != BURNED_ADMIN_SENTINEL,
+            error::permission_denied(E_ADMIN_BURNED)
+        );
 
         assert!(
             exists<PendingAdminTransfer>(old_admin),
@@ -762,6 +879,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, PendingAdminTransfer {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
         assert!(
             exists<PendingAdminTransfer>(admin_addr),
@@ -778,6 +896,36 @@ module deadmkt::pool_config {
             cancelled_by: admin_addr,
             timestamp: timestamp::now_seconds(),
         });
+    }
+
+    /// H1 keyburn: replace the admin with the sentinel address. One-way.
+    /// After this every admin entry aborts E_ADMIN_BURNED. Resurrection
+    /// guard: aborts while an admin transfer is pending (a pre-burn pending
+    /// transfer would otherwise overwrite the sentinel at confirm time).
+    public entry fun burn_admin(admin: &signer) acquires AdminConfig {
+        let admin_addr = signer::address_of(admin);
+        let config = borrow_global_mut<AdminConfig>(@deadmkt);
+
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
+        assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
+        assert!(
+            !exists<PendingAdminTransfer>(admin_addr),
+            error::invalid_state(E_PENDING_TRANSFER_EXISTS)
+        );
+
+        let previous = config.admin_address;
+        config.admin_address = BURNED_ADMIN_SENTINEL;
+
+        event::emit(AdminKeyBurned {
+            previous_admin: previous,
+            timestamp: timestamp::now_seconds(),
+        });
+    }
+
+    #[view]
+    /// H1b: true once the pool_config admin is the keyburn sentinel.
+    public fun is_admin_burned(): bool acquires AdminConfig {
+        borrow_global<AdminConfig>(@deadmkt).admin_address == BURNED_ADMIN_SENTINEL
     }
 
     // ================================================================
@@ -850,7 +998,7 @@ module deadmkt::pool_config {
         // Do not read before the decrement below.
         if (dead_count > 0) {
             let pool = borrow_global_mut<PoolConfig>(@deadmkt);
-            assert!(pool.live_nft_count >= dead_count, 0);
+            assert!(pool.live_nft_count >= dead_count, error::invalid_state(E_LIVE_COUNT_UNDERFLOW));
             pool.live_nft_count = pool.live_nft_count - dead_count;
         };
 
@@ -922,7 +1070,7 @@ module deadmkt::pool_config {
 
     public(friend) fun decrement_live_nft_count() acquires PoolConfig {
         let pool = borrow_global_mut<PoolConfig>(@deadmkt);
-        assert!(pool.live_nft_count > 0, 0);
+        assert!(pool.live_nft_count > 0, error::invalid_state(E_LIVE_COUNT_UNDERFLOW));
         pool.live_nft_count = pool.live_nft_count - 1;
     }
 
@@ -967,7 +1115,7 @@ module deadmkt::pool_config {
             };
             // Decrement count -- this NFT was still alive in the registry
             let pool = borrow_global_mut<PoolConfig>(@deadmkt);
-            assert!(pool.live_nft_count > 0, 0);
+            assert!(pool.live_nft_count > 0, error::invalid_state(E_LIVE_COUNT_UNDERFLOW));
             pool.live_nft_count = pool.live_nft_count - 1;
         };
         // If not in registry (already reaped), do nothing.
@@ -1014,6 +1162,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, HeartbeatRegistry {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
         assert!(timeout_batches >= 5, error::invalid_argument(E_BLOCKS_TOO_LOW));
 
@@ -1043,6 +1192,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, HeartbeatRegistry {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
         assert!(recommended_interval >= 1, error::invalid_argument(E_BLOCKS_TOO_LOW));
 
@@ -1070,6 +1220,7 @@ module deadmkt::pool_config {
     ) acquires AdminConfig, HeartbeatRegistry {
         let admin_addr = signer::address_of(admin);
         let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
         assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
         assert!(sweep_batch_size >= 1, error::invalid_argument(E_BLOCKS_TOO_LOW));
 
@@ -1080,6 +1231,28 @@ module deadmkt::pool_config {
             timeout_batches: registry.timeout_batches,
             recommended_interval: registry.recommended_interval,
             sweep_batch_size,
+            updated_by: admin_addr,
+            timestamp: timestamp::now_seconds(),
+        });
+    }
+
+    /// Update global minimum trade/mint quantity. Admin only.
+    /// Enforced in settlement::settle_match and tokens::validate_amounts.
+    /// Set to 0 to disable (testnet). Set to 10000000 for 100-token minimum (mainnet).
+    public entry fun update_min_trade_quantity(
+        admin: &signer,
+        min_trade_quantity: u64,
+    ) acquires AdminConfig, TradeConfig {
+        let admin_addr = signer::address_of(admin);
+        let config = borrow_global<AdminConfig>(@deadmkt);
+        assert!(config.admin_address != BURNED_ADMIN_SENTINEL, error::permission_denied(E_ADMIN_BURNED));
+        assert!(admin_addr == config.admin_address, error::permission_denied(E_NOT_ADMIN));
+
+        let trade_config = borrow_global_mut<TradeConfig>(@deadmkt);
+        trade_config.min_trade_quantity = min_trade_quantity;
+
+        event::emit(TradeConfigUpdated {
+            min_trade_quantity,
             updated_by: admin_addr,
             timestamp: timestamp::now_seconds(),
         });
@@ -1309,6 +1482,64 @@ module deadmkt::pool_config {
     }
 
     // ================================================================
+    // H2: SettlementStamps -- friend write (settlement) + public views
+    // ================================================================
+
+    /// Stamp nft_id's quiet clock at the current batch. Called by
+    /// settlement::settle_match for both parties of every settled match --
+    /// the ONLY writer (heartbeats/deposits/claims never stamp).
+    public(friend) fun record_settlement_stamp(nft_id: u64)
+        acquires SettlementStamps, BatchParams, BatchEpoch
+    {
+        let current_batch = compute_batch_id_raw();
+        let s = borrow_global_mut<SettlementStamps>(@deadmkt);
+        if (table::contains(&s.stamps, nft_id)) {
+            *table::borrow_mut(&mut s.stamps, nft_id) = current_batch;
+        } else {
+            table::add(&mut s.stamps, nft_id, current_batch);
+        };
+    }
+
+    #[view]
+    /// The ONE quiet-period/report-window constant (H2). Both
+    /// settlement::report_commit_violation and exits::burn_trustee_nft MUST
+    /// read this accessor -- never a second number.
+    public fun get_report_window_batches(): u64 { REPORT_WINDOW_BATCHES }
+
+    #[view]
+    /// H6: the Exit-guarantee hard cap on settlement_max_age.
+    public fun get_settlement_max_age_cap(): u64 { SETTLEMENT_MAX_AGE_CAP }
+
+    #[view]
+    /// (has_stamp, last_settled_batch). (false, 0) if the NFT never settled.
+    public fun get_last_settled_batch(nft_id: u64): (bool, u64) acquires SettlementStamps {
+        let s = borrow_global<SettlementStamps>(@deadmkt);
+        if (table::contains(&s.stamps, nft_id)) {
+            (true, *table::borrow(&s.stamps, nft_id))
+        } else {
+            (false, 0)
+        }
+    }
+
+    #[view]
+    /// H2 quiet predicate: true when the NFT has not participated in a
+    /// settlement within the last REPORT_WINDOW_BATCHES batches. An absent
+    /// stamp reads quiet (never-settled member -- W2). INCLUSIVE-ABORT
+    /// convention (standing rule 5): at exactly stamp + K the member is NOT
+    /// yet quiet (a burn aborts); at stamp + K + 1 it proceeds.
+    public fun is_quiet(nft_id: u64): bool
+        acquires SettlementStamps, BatchParams, BatchEpoch, AdminConfig, PendingParamUpdate, PoolConfig
+    {
+        let s = borrow_global<SettlementStamps>(@deadmkt);
+        if (!table::contains(&s.stamps, nft_id)) {
+            return true
+        };
+        let stamp = *table::borrow(&s.stamps, nft_id);
+        let current_batch = get_current_batch_id();
+        current_batch > stamp + REPORT_WINDOW_BATCHES
+    }
+
+    // ================================================================
     // R50: BlockedRegistry -- public view functions (escrow + settlement read)
     // ================================================================
 
@@ -1336,6 +1567,11 @@ module deadmkt::pool_config {
         (r.reporter, r.batch_id, r.pool_id, r.blocked_at_batch, r.enforcement_at_batch, r.commit_count)
     }
 
+    #[view]
+    public fun get_min_trade_quantity(): u64 acquires TradeConfig {
+        borrow_global<TradeConfig>(@deadmkt).min_trade_quantity
+    }
+
     // ================================================================
     // Test helpers
     // ================================================================
@@ -1343,6 +1579,17 @@ module deadmkt::pool_config {
     #[test_only]
     public fun init_for_test(deployer: &signer) {
         init_module(deployer);
+    }
+
+    #[test_only]
+    /// Test helper: bump live_nft_count for a freshly registered trader
+    /// without depositing tokens / sending a real heartbeat first.
+    /// Mirrors the side effect of pool_config::record_heartbeat for nft_id's
+    /// first heartbeat (increment_live_nft_count + create Heartbeats entry).
+    public fun record_heartbeat_for_test(nft_id: u64)
+        acquires HeartbeatRegistry, BatchParams, BatchEpoch, PoolConfig
+    {
+        record_heartbeat(nft_id)
     }
 
     #[test_only]
@@ -1363,5 +1610,53 @@ module deadmkt::pool_config {
             enforcement_at_batch,
             1,              // commit_count
         );
+    }
+
+    #[test_only]
+    /// Test helper: directly set num_pools + live_nft_count to exercise the
+    /// split/merge sizing logic without choreographing hundreds of heartbeats.
+    /// (The cancel_pool_adjustment tests note this was the missing primitive.)
+    public fun set_pool_state_for_test(num_pools: u64, live_nft_count: u64) acquires PoolConfig {
+        let pool = borrow_global_mut<PoolConfig>(@deadmkt);
+        pool.num_pools = num_pools;
+        pool.live_nft_count = live_nft_count;
+    }
+
+    #[test_only]
+    /// Test helper: exercise the live_nft_count underflow guard on the
+    /// deregister/decrement path (E_LIVE_COUNT_UNDERFLOW).
+    public fun decrement_live_nft_count_for_test() acquires PoolConfig {
+        decrement_live_nft_count()
+    }
+
+    #[test_only]
+    /// Test helper: clear a block record (mirror of block_nft_for_test;
+    /// production removal is settlement::unblock_nft, admin-gated).
+    public fun remove_block_record_for_test(nft_id: u64) acquires BlockedRegistry {
+        remove_block_record(nft_id);
+    }
+
+    #[test_only]
+    /// Test helper: write a quiet-clock stamp directly, standing in for a
+    /// settlement::settle_match participation (which needs full signed-order
+    /// fixtures). Used by the H2 quiet-gate boundary tests.
+    public fun set_settlement_stamp_for_test(nft_id: u64, batch: u64) acquires SettlementStamps {
+        let s = borrow_global_mut<SettlementStamps>(@deadmkt);
+        if (table::contains(&s.stamps, nft_id)) {
+            *table::borrow_mut(&mut s.stamps, nft_id) = batch;
+        } else {
+            table::add(&mut s.stamps, nft_id, batch);
+        };
+    }
+
+    #[test_only]
+    /// Test helper: jump the batch clock to `batch_id` by re-anchoring the
+    /// epoch at the current block. Lets hours-scale window tests (the
+    /// REPORT_WINDOW_BATCHES quiet gate, enforcement delays) reach high batch
+    /// counts without emitting thousands of block events.
+    public fun set_batch_id_for_test(batch_id: u64) acquires BatchEpoch {
+        let epoch = borrow_global_mut<BatchEpoch>(@deadmkt);
+        epoch.anchor_block = block::get_current_block_height();
+        epoch.anchor_batch_id = batch_id;
     }
 }
